@@ -5,8 +5,8 @@ defmodule ClaudeNotify.RouterTest do
   import Plug.Conn
 
   alias ClaudeNotify.{
+    EventInbox,
     HandoffStore,
-    MemoryStore,
     ProjectRegistry,
     ProjectScope,
     ReplayCache,
@@ -228,16 +228,24 @@ defmodule ClaudeNotify.RouterTest do
     assert Router.call(replay, Router.init([])).status == 403
   end
 
-  test "durable capture stays behind the bounded queue and preserves overload responses" do
-    :sys.suspend(MemoryStore)
+  test "the bounded queue rejects overload while reserving space for stops" do
+    # Capture can skip MemoryStore for unregistered projects. Hold the actual
+    # inbox worker instead, independent of project discovery and network speed.
+    owner = self()
+    original = :sys.get_state(EventInbox).handler
 
-    on_exit(fn ->
-      try do
-        :sys.resume(MemoryStore)
-      catch
-        :exit, _ -> :ok
+    hold = fn _ ->
+      ref = Process.monitor(owner)
+      send(owner, {:held, self()})
+
+      receive do
+        :release -> Process.demonitor(ref, [:flush])
+        {:DOWN, ^ref, :process, ^owner, _} -> :ok
       end
-    end)
+    end
+
+    :sys.replace_state(EventInbox, &%{&1 | handler: hold})
+    on_exit(fn -> :sys.replace_state(EventInbox, &%{&1 | handler: original}) end)
 
     max_children = Application.fetch_env!(:claude_notify, :max_event_concurrency)
 
@@ -270,7 +278,24 @@ defmodule ClaudeNotify.RouterTest do
     assert overloaded.status == 503
     assert Jason.decode!(overloaded.resp_body)["error"] == "event queue overloaded"
 
-    :sys.resume(MemoryStore)
+    workers =
+      for _ <- 1..max_children do
+        assert_receive {:held, pid}, 5_000
+        pid
+      end
+
+    stop =
+      signed_events_conn(%{
+        "event" => "stop",
+        "event_id" => "saturation-stop",
+        "session_id" => "saturation-1"
+      })
+      |> Router.call(Router.init([]))
+
+    assert stop.status == 202
+    Enum.each(workers, &send(&1, :release))
+    assert_receive {:held, stop_worker}, 5_000
+    send(stop_worker, :release)
     wait_for_event_tasks()
   end
 
@@ -330,7 +355,8 @@ defmodule ClaudeNotify.RouterTest do
   defp wait_for_event_tasks(0), do: flunk("event tasks did not drain")
 
   defp wait_for_event_tasks(attempts) do
-    if Task.Supervisor.children(ClaudeNotify.EventTaskSupervisor) == [] do
+    if :sys.get_state(EventInbox).pending == [] and
+         Task.Supervisor.children(ClaudeNotify.EventTaskSupervisor) == [] do
       :ok
     else
       Process.sleep(10)

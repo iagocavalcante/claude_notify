@@ -51,7 +51,7 @@ defmodule ClaudeNotify.TailscaleClientTest do
     ssh = fake_ssh(dir)
 
     config = %{
-      ssh_host: "ssh-tron",
+      ssh_host: "relay.example",
       ssh_path: ssh,
       tailscale_path: "tailscale",
       mode: :serve,
@@ -73,12 +73,27 @@ defmodule ClaudeNotify.TailscaleClientTest do
     assert resources.tailscale_remote_port == 45_302
     assert is_port(resources.connector_port)
 
-    commands = File.read!(ssh <> ".log")
-    assert commands =~ "-R 127.0.0.1:45302:127.0.0.1:41003 ssh-tron"
-    assert commands =~ "ssh-tron 'tailscale' 'serve' '--bg' '--yes' '--https=44302'"
+    # The supervised connector starts asynchronously. Wait for its own
+    # command, not the independent, synchronous status/serve log entries.
+    commands = await_reverse_command(ssh <> ".log", 100)
+    assert commands =~ "-R 127.0.0.1:45302:127.0.0.1:41003 relay.example"
+    assert commands =~ "relay.example 'tailscale' 'serve' '--bg' '--yes' '--https=44302'"
 
     Port.close(resources.connector_port)
     assert :ok = TailscaleClient.cleanup(config, resources)
+  end
+
+  defp await_reverse_command(_path, 0), do: flunk("reverse relay did not start")
+
+  defp await_reverse_command(path, tries) do
+    commands = File.read!(path)
+
+    if commands =~ "-R " do
+      commands
+    else
+      Process.sleep(50)
+      await_reverse_command(path, tries - 1)
+    end
   end
 
   defp fake_tailscale(dir) do

@@ -2063,7 +2063,7 @@ defmodule ClaudeNotify.TelegramPollerTest do
       assert [job] = JobStore.list(store)
       wait_for_status(store, job.id, :failed)
 
-      assert_receive {:telegram_edit_buttons, _message_id, text, buttons}
+      assert_receive {:telegram_edit_buttons, _message_id, text, buttons}, 2000
       assert text =~ "failed"
       assert text =~ "boom: something broke"
       assert ["Show output", "jobshowoutput:" <> _] = Enum.at(buttons, 0)
@@ -2096,7 +2096,7 @@ defmodule ClaudeNotify.TelegramPollerTest do
       assert [job] = JobStore.list(store)
       wait_for_status(store, job.id, :failed)
 
-      assert_receive {:telegram_edit_buttons, _message_id, _text, _buttons}
+      assert_receive {:telegram_edit_buttons, _message_id, _text, _buttons}, 2000
 
       TelegramPoller.handle_update(callback_update("jobshowoutput:#{job.id}"), state)
 
