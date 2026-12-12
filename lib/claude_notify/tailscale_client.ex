@@ -27,6 +27,14 @@ defmodule ClaudeNotify.TailscaleClient do
          {:ok, hostname} <- hostname(config),
          {:ok, https_port} <- require_port(config, :https_port, :tailscale_port_unavailable),
          {:ok, connector_port, target_url} <- prepare_target(config, local_url) do
+      if callback = config[:checkpoint] do
+        callback.(%{
+          tailscale_mode: mode(config),
+          tailscale_https_port: https_port,
+          tailscale_remote_port: config[:remote_port]
+        })
+      end
+
       case enable(config, mode(config), https_port, target_url) do
         :ok ->
           suffix = if https_port == 443, do: "", else: ":#{https_port}"
@@ -59,16 +67,14 @@ defmodule ClaudeNotify.TailscaleClient do
           Logger.warning(
             "Tailscale preview cleanup failed (status #{status}): #{summarize(output)}"
           )
+
+          {:error, :cleanup_failed}
       end
     else
       _ -> :ok
     end
-
-    :ok
   rescue
-    error ->
-      Logger.warning("Tailscale preview cleanup failed: #{Exception.message(error)}")
-      :ok
+    _ -> {:error, :cleanup_failed}
   end
 
   defp prepare_target(config, local_url) do
@@ -133,10 +139,7 @@ defmodule ClaudeNotify.TailscaleClient do
     ssh = ssh_executable(config)
 
     port =
-      Port.open({:spawn_executable, ssh}, [
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
+      ClaudeNotify.ChildEnvironment.preview_process(ssh,
         args: [
           "-N",
           "-T",
@@ -152,7 +155,7 @@ defmodule ClaudeNotify.TailscaleClient do
           "127.0.0.1:#{remote_port}:127.0.0.1:#{local_port}",
           config.ssh_host
         ]
-      ])
+      )
 
     Process.sleep(500)
 

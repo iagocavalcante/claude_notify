@@ -103,7 +103,7 @@ defmodule ClaudeNotify.JobSupervisor do
 
   # A runner can finish (and stop) between which_children/1 listing it and
   # this call - treated the same as "not this job's runner", not a crash.
-  defp runner_job_id(pid) do
+  def runner_job_id(pid) do
     ClaudeNotify.JobRunner.job_id(pid)
   catch
     :exit, _ -> nil
@@ -168,7 +168,19 @@ defmodule ClaudeNotify.JobSupervisor do
     def init(opts) do
       cap = Keyword.get(opts, :cap, Application.get_env(:claude_notify, :job_concurrency, 3))
       dynamic_supervisor = Keyword.get(opts, :dynamic_supervisor, ClaudeNotify.JobSupervisor)
-      {:ok, %__MODULE__{cap: cap, dynamic_supervisor: dynamic_supervisor}}
+
+      running =
+        DynamicSupervisor.which_children(dynamic_supervisor)
+        |> Enum.reduce(%{}, fn
+          {_, pid, :worker, _}, acc when is_pid(pid) ->
+            Map.put(acc, Process.monitor(pid), ClaudeNotify.JobSupervisor.runner_job_id(pid))
+
+          _, acc ->
+            acc
+        end)
+
+      if pid = Process.whereis(ClaudeNotify.TelegramPoller), do: send(pid, :recover_queued)
+      {:ok, %__MODULE__{cap: cap, running: running, dynamic_supervisor: dynamic_supervisor}}
     end
 
     @impl true
@@ -199,7 +211,20 @@ defmodule ClaudeNotify.JobSupervisor do
     end
 
     @impl true
-    def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
+    def handle_info({:DOWN, ref, :process, _pid, reason}, state) do
+      id = state.running[ref]
+
+      if is_integer(id) and reason != :normal and
+           state.dynamic_supervisor == ClaudeNotify.JobSupervisor do
+        case JobStore.get(id) do
+          %{status: status} = job when status in [:running, :awaiting_input] ->
+            JobStore.interrupt_if_unchanged(JobStore, job)
+
+          _ ->
+            :ok
+        end
+      end
+
       state = %{state | running: Map.delete(state.running, ref)}
       {:noreply, dequeue(state)}
     end
@@ -254,12 +279,18 @@ defmodule ClaudeNotify.JobSupervisor do
 
       with {:ok, engine} <- resolve_engine(opts, job),
            {:ok, scope} <- scope_result,
+           :ok <- validate_identity(job, scope),
            child_spec = job_runner_child_spec(job, engine, scope, opts, job_store),
            {:ok, pid} <- DynamicSupervisor.start_child(state.dynamic_supervisor, child_spec) do
         ref = Process.monitor(pid)
         {:ok, %{state | running: Map.put(state.running, ref, job.id)}}
       end
     end
+
+    defp validate_identity(%{project_id: id}, %{id: actual}) when is_binary(id) and id != actual,
+      do: {:error, :project_identity_changed}
+
+    defp validate_identity(_, _), do: :ok
 
     defp job_runner_child_spec(job, engine, scope, opts, job_store) do
       {JobRunner,

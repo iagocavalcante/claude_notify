@@ -59,7 +59,7 @@ Terminal.app — keystrokes injected into correct tab
 - **macOS** (uses AppleScript for terminal keystroke injection)
 - **Terminal.app** (not iTerm2 — AppleScript targets Terminal.app tabs by TTY)
 - **Elixir >= 1.19** and **Erlang/OTP >= 28**
-- **python3** (used by hook scripts for JSON processing)
+- **python3** (signs hook requests and manages preview processes)
 - **cloudflared** or **Tailscale CLI** (optional; choose either for remote web previews)
 - **Google Chrome or Microsoft Edge plus the paired Claude browser extension** (optional; required only for browser-enabled Claude jobs)
 - A **Telegram Bot** (create one via [@BotFather](https://t.me/BotFather))
@@ -219,7 +219,7 @@ the Mac unless it is on power with an external display. Set
 - Replayed signed payloads are rejected.
 - Preview creation is available only through the authorized Telegram chat. Cloudflare policies allow only configured OTP emails; Tailscale Serve obeys tailnet identity and grants. Tailscale Funnel is public and must be explicitly enabled.
 - Tunnel tokens are passed to `cloudflared` through its environment, never placed in Telegram messages, process arguments, or the persistent preview store.
-- The HTTP surface exposes exactly three routes — `GET /health`, asynchronous `POST /api/events`, and signed `POST /api/context` for bounded startup claims. Anything else, including `/debug/*`, returns `404`.
+- HTTP binds to IPv4 loopback. Dashboard credentials are independent of the two signed hook endpoints.
 
 ## Configuration
 
@@ -367,14 +367,39 @@ The extension pairing belongs to the local Claude/browser installation, so it re
 
 If Claude recognizes a skill but reports that browser tools are unavailable, check that the extension says it is connected, Chrome is running, and the job was created after enabling the environment variable and restarting the service. Existing terminal processes do not gain the `--chrome` startup flag retroactively; use `/chrome` in that session or start a new Claude Code process.
 
+## Local activity dashboard
+
+Open [the dashboard](http://127.0.0.1:4040/) from the service host. Enter the key from
+`~/.claude_notify/dashboard.token` (created with mode `0600`). The page keeps the key
+in memory until you sign out or reload. To rotate it, move the file aside and restart.
+Treat the key as private. The page reads session answers, recent assistant progress,
+job states, delivery status and preview links. Use Telegram for actions.
+
+- `GET /health` checks liveness. `GET /ready` reports intake availability and catalog state. The catalog can be warming while hooks are accepted.
+- Authenticated `GET /api/v1/sessions`, `/api/v1/jobs` and `/api/v1/previews` support `page`, `limit` (maximum 100) and `If-None-Match`. Only the session detail endpoint returns assistant text. Send the dashboard key in the Bearer authorization header.
+- `POST /api/events` accepts a signed body up to 1 MiB. Critical events are journaled before a 202. Workers serialize each session. Under pressure, redundant tool updates can be dropped to preserve room for stops and questions. Hooks retry transient failures within a short deadline, signing each attempt with the same event ID.
+- `POST /api/context` remains a separate signed startup operation. Loading the dashboard never consumes a handoff.
+
+### Delivery and recovery
+
+Quiet mode prefers an explicit Stop reply, then a Codex final answer for that turn. Commentary stays in history. Each confirmed Telegram part installs a reply route. The cursor and pending replies share one session snapshot. Rejected transient sends retry up to four times. A transport failure after sending can have an unknown outcome. Check Telegram before manually retrying an uncertain delivery.
+
+If a session snapshot is unreadable, event admission pauses and the original stays intact. Stop the service, preserve the bad file and inspect the previous `session_store.dat.bak` before restoring. The inbox uses `events.dat` and retains a bounded window of event fingerprints. A restart marks only interrupted jobs inherited from the previous run. Queued work resumes after catalog validation.
+
+In-memory indexes track retention by project and session. They are rebuilt from the ordered snapshot on startup. The raw memory snapshot has a companion SQLite journal at the snapshot path with `.sqlite3` appended. Keep both together when backing up. The service checkpoints after 256 new entries and on orderly store termination. The search index is separate. Before rolling back to an older release, stop gracefully and verify that the journal has been checkpointed.
+
 ## Ephemeral web previews
+
+For static sites, put the public output in a dedicated `dist/`, `build/` or `public/` directory containing `index.html`. The automatic fallback excludes the repository root, hidden paths, directory listings and symlinks. Only preview trusted worktrees. Project commands run under the service account with a restricted environment.
+
+A public Funnel route requires an extra confirmation. A preview with a different access policy, revision or provider must be removed before reuse. Failed removals remain visible as pending and are retried after expiration or restart.
 
 After a dispatcher job creates a web app, tap **Preview** on its completion report or send `/preview <job-id> [cloudflare|tailscale]`. Claude Notify will:
 
 1. Start the app inside that job's isolated worktree on an available loopback port.
 2. Select the configured provider automatically, or use the provider named in the command.
 3. Return the HTTPS URL in Telegram and keep the Mac awake while the preview is active.
-4. Remove the local process and provider resources when its TTL expires or `/unpreview <preview-id>` is sent. Saved resources are reconciled after a service restart.
+4. Stop local processes and request removal of provider resources when its TTL expires or `/unpreview <preview-id>` is sent. Saved resources are reconciled after a service restart.
 
 ### Cloudflare Access
 
@@ -597,7 +622,7 @@ Each entry needs an absolute `path` that is the toplevel of a git repository; in
 ]
 ```
 
-File entries take precedence over application-config entries with the same name. The registry is (re)loaded on every job-launch attempt, so editing either source is picked up without restarting the app.
+File entries take precedence over application-config entries with the same name. Discovery runs in the background on startup and refreshes every 15 minutes. Git identity is checked when launching a job. While the first scan runs, terminal notifications and the HTTP API stay available.
 
 ### Commands
 
@@ -638,7 +663,7 @@ command also works when replying to a tracked terminal or dispatcher message.
 
 When a job finishes, its activity message is replaced with a report and buttons:
 
-- **Completed** → `[Show diff]` `[Create PR]` `[Discard]`. `Show diff` sends the job's `git diff` against the repo's current branch as a separate message (or "No changes to show." if empty). **`Create PR` is the only path in this codebase that ever runs `git push` or `gh pr create`** — it pushes the job's branch (`git push -u origin <branch>`) and then runs `gh pr create`, replying with the PR URL on success or an explicit failure message (distinguishing a push failure from a push-succeeded-but-`gh`-failed case) otherwise. It refuses if the job isn't `:completed` or if its worktree no longer exists on disk.
+- **Completed** → tap **Create PR** to inspect the destination, branches, commit, title and body. To edit the public text, reply to the review with a title on the first line and a description below it. **Publish PR** consumes a single-use, five-minute confirmation. A changed commit or destination requires a new review. The metadata uses a neutral job number and description. This action requires a GitHub.com origin and an authenticated GitHub CLI. Review the actual changes before publishing.
 - **Failed** → `[Show output]` `[Discard]`. `Show output` sends the job's `error_tail` (the engine's own reported error, or the tail of its raw stdout if it crashed before reporting one).
 - **`Discard`** tears down the job's worktree and branch (`ClaudeNotify.WorktreeManager.discard/1`) and edits the report to say so. For a job still `:queued`/`:running`/`:awaiting_input` (reachable via `/cancel <id>` too), this also drives the status to `:discarded`. For an already-terminal job (`:completed`/`:failed`), discarding only removes the worktree — the job's historical `:completed`/`:failed` status is left untouched, since the job did genuinely finish; only its now-unwanted worktree is being cleaned up.
 
@@ -671,7 +696,7 @@ Up to `:claude_notify, :job_concurrency` (default 3) jobs run at once; requests 
 - **Worktree isolation** — every job gets its own `git worktree` on a fresh branch (`job/<job_id>-<slug>`) under a dedicated base directory (`~/.claude_notify/worktrees/<repo>/<job_id>` by default, configurable via `:claude_notify, :worktree_base_dir`). The job's prompt is wrapped with rules telling the engine to stay inside that worktree and never touch any other checkout.
 - **Allowlisted paths only** — a job can only target a validated Git repository discovered inside a configured workspace root or explicitly listed in the registry. Unknown names fail cleanly instead of falling back to arbitrary paths.
 - **Authorized chat gate** — every dispatcher command and button callback is rejected unless it comes from the configured `TELEGRAM_CHAT_ID`, same as every other Telegram command in this app.
-- **Human gate: nothing pushes or opens a PR except `Create PR`** — the wrapped prompt explicitly forbids the engine itself from running `git push` or opening a pull request; committing locally is the end of a job's own work. Turning a job's commit into a PR is the deliberate, separate, human-triggered `Create PR` button described above — no other code path does this.
+- **Human approval for PRs** — the wrapped prompt explicitly forbids the engine itself from running `git push` or opening a pull request; committing locally is the end of a job's own work. Turning a job's commit into a PR is the deliberate, separate, two-step PR review described above — no other code path does this.
 - **Boot reconciliation** — see below.
 
 ### Reconciliation

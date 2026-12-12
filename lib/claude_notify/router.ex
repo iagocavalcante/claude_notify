@@ -14,6 +14,12 @@ defmodule ClaudeNotify.Router do
 
   plug(:dispatch)
 
+  get("/", do: ClaudeNotify.Web.asset(conn, "index.html"))
+  get("/app.css", do: ClaudeNotify.Web.asset(conn, "app.css"))
+  get("/app.js", do: ClaudeNotify.Web.asset(conn, "app.js"))
+  get("/api/v1/*path", do: ClaudeNotify.Web.api(conn, path))
+  get("/ready", do: ClaudeNotify.Web.ready?(conn))
+
   get "/health" do
     send_resp(conn, 200, Jason.encode!(%{status: "ok"}))
   end
@@ -93,7 +99,25 @@ defmodule ClaudeNotify.Router do
     send_resp(conn, 404, Jason.encode!(%{error: "not found"}))
   end
 
-  defp validate_payload(%{"event" => _, "session_id" => _}), do: :ok
+  defp validate_payload(%{"event" => event, "session_id" => id} = params)
+       when event in ~w(prompt session_start session_end notification tool_use stop) and
+              is_binary(id) and byte_size(id) in 1..256 do
+    fields =
+      ~w(working_dir prompt message transcript_path tool_name tool_input tool_output stop_reason
+      assistant_response git_diff term_session_id tmux_pane tmux_socket tty_path source notification_type)
+
+    if String.trim(id) != "" and params["engine"] in [nil, "claude", "codex"] and
+         Enum.all?(fields, &(is_nil(params[&1]) or is_binary(params[&1]))) and
+         Enum.all?(
+           ~w(turn_id event_id),
+           &(is_nil(params[&1]) or (is_binary(params[&1]) and byte_size(params[&1]) in 1..256))
+         ) do
+      :ok
+    else
+      {:error, :invalid_payload}
+    end
+  end
+
   defp validate_payload(_), do: {:error, :missing_event_or_session_id}
 
   defp validate_context_payload(%{
@@ -137,12 +161,12 @@ defmodule ClaudeNotify.Router do
   end
 
   defp enqueue_event(params) do
-    case Task.Supervisor.start_child(ClaudeNotify.EventTaskSupervisor, fn ->
-           ClaudeNotify.EventHandler.handle_event(params)
-         end) do
-      {:ok, _pid} -> :ok
-      {:error, :max_children} -> {:error, :queue_overloaded}
-      {:error, reason} -> {:error, reason}
+    if ClaudeNotify.SessionStore.ready?() do
+      ClaudeNotify.EventInbox.enqueue(params)
+    else
+      {:error, :queue_overloaded}
     end
+  catch
+    :exit, _ -> {:error, :queue_overloaded}
   end
 end

@@ -30,6 +30,7 @@ if not message and d.get("hook_event_name") == "PermissionRequest":
         message += f"\n\n{detail}"
 out = {
     "event": "notification",
+    "turn_id": d.get("turn_id") or None,
     "event_id": d.get("event_id") or d.get("hook_event_id") or str(uuid.uuid4()),
     "observed_at": int(time.time() * 1000),
     "engine": sys.argv[6],

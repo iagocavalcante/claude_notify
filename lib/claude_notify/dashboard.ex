@@ -15,7 +15,7 @@ defmodule ClaudeNotify.Dashboard do
 
   alias ClaudeNotify.{
     Telegram,
-    SessionStore,
+    WorkspaceView,
     JobStore,
     MessageFormatter,
     PreviewManager,
@@ -167,18 +167,18 @@ defmodule ClaudeNotify.Dashboard do
 
   defp build_dashboard_content do
     sessions =
-      SessionStore.terminal_sessions()
+      WorkspaceView.sessions()
 
     jobs =
       if Process.whereis(JobStore) do
-        JobStore.list()
+        WorkspaceView.jobs()
         |> Enum.filter(&(&1.status in @active_job_statuses))
       else
         []
       end
 
     previews =
-      if Process.whereis(PreviewManager), do: PreviewManager.list(), else: []
+      if Process.whereis(PreviewManager), do: WorkspaceView.previews(), else: []
 
     build_dashboard_content(sessions, jobs, previews, System.system_time(:second))
   end
@@ -257,7 +257,9 @@ defmodule ClaudeNotify.Dashboard do
         end)
 
       preview_buttons =
-        Enum.map(previews, fn preview ->
+        previews
+        |> Enum.filter(&(Map.get(&1, :status, :active) == :active and is_binary(&1.url)))
+        |> Enum.map(fn preview ->
           [
             %{
               text: "Open preview ##{preview.id} · job ##{preview.job_id}",
@@ -333,6 +335,14 @@ defmodule ClaudeNotify.Dashboard do
       details =
         "   Terminal #{short_id} · #{session_status_label(status)} · #{duration} · #{prompts} prompts"
 
+      delivery =
+        case session[:delivery] do
+          nil -> ""
+          status -> " · #{status}"
+        end
+
+      details = details <> delivery
+
       last_tool =
         case session[:last_tool] do
           nil -> []
@@ -352,12 +362,19 @@ defmodule ClaudeNotify.Dashboard do
     Enum.flat_map(previews, fn preview ->
       remaining = format_duration(max((Map.get(preview, :expires_at) || now) - now, 0))
       provider = Map.get(preview, :provider) || :cloudflare
+
+      remaining =
+        case Map.get(preview, :status, :active) do
+          :active -> "#{remaining} left"
+          status -> to_string(status)
+        end
+
       icon = if Map.get(preview, :access) == :public, do: "🌐", else: "🔐"
 
       [
         "#{icon} *Web preview* · `#{MessageFormatter.escape_code_public(Map.get(preview, :project) || "job")}`",
         MessageFormatter.escape_full(
-          "   Preview ##{preview.id} · job ##{preview.job_id} · #{provider} · #{remaining} left"
+          "   Preview ##{preview.id} · job ##{preview.job_id} · #{provider} · #{remaining}"
         )
       ]
     end)

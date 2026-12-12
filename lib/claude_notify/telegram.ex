@@ -506,6 +506,10 @@ defmodule ClaudeNotify.Telegram do
     |> Enum.reverse()
   end
 
+  def send_part(text, reply_to) do
+    send_html_chunk_with_fallback(text, 0, parse_mode: "HTML", reply_to_message_id: reply_to)
+  end
+
   defp send_html_chunk_with_fallback(text, retries, opts) do
     case send_with_429_retry(text, retries, opts) do
       {:error, {400, body}} = error ->
@@ -716,7 +720,7 @@ defmodule ClaudeNotify.Telegram do
   defp api_post(method, body, req_opts \\ []) do
     url = "#{base_url()}/bot#{token()}/#{method}"
 
-    case Req.post(url, [json: body] ++ req_opts) do
+    case Req.post(url, [json: body, retry: false] ++ req_opts) do
       {:ok, %{status: 200, body: resp_body}} ->
         {:ok, resp_body}
 

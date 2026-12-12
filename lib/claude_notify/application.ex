@@ -5,12 +5,15 @@ defmodule ClaudeNotify.Application do
 
   @impl true
   def start(_type, _args) do
+    ClaudeNotify.Web.ensure_token()
     port = Application.get_env(:claude_notify, :port, 4040)
     max_event_concurrency = Application.get_env(:claude_notify, :max_event_concurrency, 8)
 
     children =
       [
-        ClaudeNotify.ProjectScope,
+        {Task.Supervisor, name: ClaudeNotify.Background},
+        {ClaudeNotify.ProjectScope,
+         async: Application.get_env(:claude_notify, :start_job_reconciler, true)},
         ClaudeNotify.ReplayCache,
         ClaudeNotify.MemoryStore,
         ClaudeNotify.HandoffStore,
@@ -27,15 +30,14 @@ defmodule ClaudeNotify.Application do
         keep_awake_child() ++
         [
           ClaudeNotify.JobTranscript,
-          ClaudeNotify.JobSupervisor,
-          ClaudeNotify.JobSupervisor.Dispatcher
+          ClaudeNotify.JobSupervisor
         ] ++
         reconciler_child() ++
         [
+          ClaudeNotify.JobSupervisor.Dispatcher,
           {Task.Supervisor, name: ClaudeNotify.VoiceTaskSupervisor, max_children: 1},
-          {Task.Supervisor,
-           name: ClaudeNotify.EventTaskSupervisor, max_children: max_event_concurrency},
-          {Bandit, plug: ClaudeNotify.Router, port: port}
+          {ClaudeNotify.EventPipeline, max_event_concurrency},
+          {Bandit, plug: ClaudeNotify.Router, ip: {127, 0, 0, 1}, port: port}
         ] ++ poller_child()
 
     opts = [strategy: :one_for_one, name: ClaudeNotify.Supervisor]
@@ -58,16 +60,9 @@ defmodule ClaudeNotify.Application do
     end
   end
 
-  # Runs ClaudeNotify.JobReconciler once, right after JobStore/JobSupervisor
-  # are up. `Task`'s default child_spec is `restart: :temporary`, matching
-  # the one-shot nature of a boot reconciliation pass - if it somehow
-  # crashes despite its own internal rescue, :one_for_one means the rest of
-  # the app keeps booting. Disabled by default under :test so `mix test`
-  # never reconciles against a developer's real ~/.claude_notify state (see
-  # :start_poller above for the same concern/pattern).
   defp reconciler_child do
     if Application.get_env(:claude_notify, :start_job_reconciler, true) do
-      [{Task, &ClaudeNotify.JobReconciler.run/0}]
+      [ClaudeNotify.JobReconciler]
     else
       []
     end

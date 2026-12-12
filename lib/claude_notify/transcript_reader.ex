@@ -34,10 +34,16 @@ defmodule ClaudeNotify.TranscriptReader do
   only the latest assistant message from a bounded tail is returned, avoiding
   a flood when the service discovers a long-running terminal session.
   """
-  def assistant_messages_since(nil, _cursor), do: :error
-  def assistant_messages_since("", _cursor), do: :error
+  def assistant_messages_since(path, cursor) do
+    with {:ok, entries, next} <- entries_since(path, cursor) do
+      {:ok, Enum.map(entries, & &1.text), next}
+    end
+  end
 
-  def assistant_messages_since(transcript_path, cursor) do
+  def entries_since(nil, _cursor), do: :error
+  def entries_since("", _cursor), do: :error
+
+  def entries_since(transcript_path, cursor) do
     with {:ok, %{type: :regular, size: size}} <- File.stat(transcript_path),
          {start, first_attachment?} <- read_start(cursor, size),
          {:ok, data} <- read_from(transcript_path, start) do
@@ -48,7 +54,7 @@ defmodule ClaudeNotify.TranscriptReader do
         |> drop_partial_prefix(start, first_attachment?)
         |> String.split("\n", trim: true)
         |> Enum.flat_map(&extract_assistant_texts/1)
-        |> Enum.reject(&(&1 == ""))
+        |> Enum.reject(&(&1.text == ""))
         |> Enum.dedup()
         |> maybe_latest_only(first_attachment?)
 
@@ -136,23 +142,21 @@ defmodule ClaudeNotify.TranscriptReader do
   defp maybe_latest_only(messages, false), do: messages
 
   defp extract_assistant_texts(line) do
-    text =
-      case Jason.decode(line) do
-        {:ok, %{"message" => %{"role" => "assistant", "content" => content}}} ->
-          extract_text_from_content(content)
+    case Jason.decode(line) do
+      {:ok, %{"message" => %{"role" => "assistant", "content" => content}}} ->
+        [%{phase: nil, text: extract_text_from_content(content)}]
 
-        {:ok,
-         %{
-           "type" => "response_item",
-           "payload" => %{"type" => "message", "role" => "assistant", "content" => content}
-         }} ->
-          extract_text_from_content(content)
+      {:ok,
+       %{
+         "type" => "response_item",
+         "payload" =>
+           %{"type" => "message", "role" => "assistant", "content" => content} = payload
+       }} ->
+        [%{phase: payload["phase"], text: extract_text_from_content(content)}]
 
-        _ ->
-          ""
-      end
-
-    if text == "", do: [], else: [text]
+      _ ->
+        []
+    end
   end
 
   defp extract_text_from_content(content) when is_list(content) do

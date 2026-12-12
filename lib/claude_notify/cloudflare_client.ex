@@ -28,32 +28,37 @@ defmodule ClaudeNotify.CloudflareClient do
   end
 
   def cleanup(config, resources) do
-    delete_if_present(config, :access_app_id, resources, fn id ->
-      request(config, :delete, "/accounts/#{config.account_id}/access/apps/#{id}")
-    end)
+    # Keep Access in place if DNS still points at this tunnel.
+    with :ok <-
+           delete_if_present(config, :dns_record_id, resources, fn id ->
+             request(config, :delete, "/zones/#{config.zone_id}/dns_records/#{id}")
+           end),
+         :ok <-
+           delete_if_present(config, :tunnel_id, resources, fn id ->
+             request(
+               config,
+               :delete,
+               "/accounts/#{config.account_id}/cfd_tunnel/#{id}/connections"
+             )
+           end),
+         :ok <-
+           delete_if_present(config, :tunnel_id, resources, fn id ->
+             request(config, :delete, "/accounts/#{config.account_id}/cfd_tunnel/#{id}")
+           end) do
+      delete_if_present(config, :access_app_id, resources, fn id ->
+        request(config, :delete, "/accounts/#{config.account_id}/access/apps/#{id}")
+      end)
+    end
+  end
 
-    delete_if_present(config, :dns_record_id, resources, fn id ->
-      request(config, :delete, "/zones/#{config.zone_id}/dns_records/#{id}")
-    end)
-
-    delete_if_present(config, :tunnel_id, resources, fn id ->
-      request(
-        config,
-        :delete,
-        "/accounts/#{config.account_id}/cfd_tunnel/#{id}/connections"
-      )
-    end)
-
-    delete_if_present(config, :tunnel_id, resources, fn id ->
-      request(config, :delete, "/accounts/#{config.account_id}/cfd_tunnel/#{id}")
-    end)
-
-    :ok
+  defp checkpoint(config, resources) do
+    if callback = config[:checkpoint], do: callback.(resources)
+    resources
   end
 
   defp provision_tunnel(config, tunnel, otp_idp_id, hostname, local_url, name) do
     tunnel_id = tunnel["id"]
-    resources = %{tunnel_id: tunnel_id}
+    resources = checkpoint(config, %{tunnel_id: tunnel_id})
 
     with :ok <- require_present(tunnel_id, :missing_tunnel_id),
          :ok <- require_present(tunnel["token"], :missing_tunnel_token),
@@ -61,7 +66,7 @@ defmodule ClaudeNotify.CloudflareClient do
          {:ok, dns} <- create_dns_record(config, tunnel_id, hostname) do
       provision_access(
         config,
-        Map.put(resources, :dns_record_id, dns["id"]),
+        checkpoint(config, Map.put(resources, :dns_record_id, dns["id"])),
         tunnel["token"],
         otp_idp_id,
         hostname,
@@ -75,7 +80,7 @@ defmodule ClaudeNotify.CloudflareClient do
   defp provision_access(config, resources, tunnel_token, otp_idp_id, hostname, name) do
     case create_access_app(config, hostname, name, otp_idp_id) do
       {:ok, app} ->
-        resources = Map.put(resources, :access_app_id, app["id"])
+        resources = checkpoint(config, Map.put(resources, :access_app_id, app["id"]))
 
         case create_access_policy(config, app["id"], name) do
           {:ok, policy} ->
@@ -206,14 +211,13 @@ defmodule ClaudeNotify.CloudflareClient do
             :ok
 
           {:error, reason} ->
-            Logger.warning("Cloudflare cleanup failed for #{key}: #{inspect(reason)}")
+            Logger.warning("Cloudflare cleanup failed for #{key}")
+            {:error, reason}
         end
 
       _ ->
         :ok
     end
-
-    :ok
   end
 
   defp request(config, method, path, body \\ nil) do

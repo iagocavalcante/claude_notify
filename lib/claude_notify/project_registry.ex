@@ -224,8 +224,20 @@ defmodule ClaudeNotify.ProjectRegistry do
     do: File.dir?(Path.join(path, ".git")) or File.regular?(Path.join(path, ".git"))
 
   defp within_root?(path, canonical_root) do
-    resolved = physical_path(path)
-    resolved == canonical_root or String.starts_with?(resolved, canonical_root <> "/")
+    # The parent was already checked. Only a link can leave the root.
+    case File.lstat(path) do
+      {:ok, %{type: :directory}} ->
+        true
+
+      {:ok, %{type: :symlink}} ->
+        resolved = physical_path(path)
+
+        is_binary(canonical_root) and is_binary(resolved) and
+          (resolved == canonical_root or String.starts_with?(resolved, canonical_root <> "/"))
+
+      _ ->
+        false
+    end
   end
 
   @ignored_directories ~w(.git .cache .direnv .elixir_ls _build deps node_modules vendor)
@@ -344,14 +356,5 @@ defmodule ClaudeNotify.ProjectRegistry do
     end
   end
 
-  # git rev-parse --show-toplevel resolves symlinks in the path (e.g. macOS's
-  # /tmp -> /private/tmp), so the configured path must be resolved the same
-  # way before comparing - otherwise a real toplevel would be misclassified
-  # as "not a toplevel" whenever an ancestor directory is a symlink.
-  defp physical_path(path) do
-    case System.cmd("pwd", ["-P"], cd: path, stderr_to_stdout: true) do
-      {output, 0} -> String.trim(output)
-      _ -> Path.expand(path)
-    end
-  end
+  defp physical_path(path), do: ClaudeNotify.PathSafety.physical_path(path)
 end

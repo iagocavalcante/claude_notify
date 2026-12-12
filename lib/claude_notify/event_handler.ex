@@ -1,7 +1,7 @@
 defmodule ClaudeNotify.EventHandler do
   require Logger
 
-  @session_opt_keys ~w(tty_path tmux_pane tmux_socket term_session_id transcript_path engine)
+  @session_opt_keys ~w(tty_path tmux_pane tmux_socket term_session_id transcript_path engine turn_id)
   @failure_reasons ~w(error crash failed)
 
   alias ClaudeNotify.{
@@ -18,15 +18,27 @@ defmodule ClaudeNotify.EventHandler do
     Continuity
   }
 
-  def handle_event(%{"event" => "prompt"} = params) do
+  def handle_event(%{"session_id" => id, "event" => event} = params)
+      when event in ["stop", "tool_use", "notification"] do
+    incoming = params["turn_id"]
+
+    case SessionStore.get_session(id) do
+      %{turn_id: turn} when is_binary(turn) and is_binary(incoming) and turn != incoming -> :ok
+      _ -> process_event(params)
+    end
+  end
+
+  def handle_event(params), do: process_event(params)
+
+  defp process_event(%{"event" => "prompt"} = params) do
     if TerminalOutput.task_notification?(params), do: :ok, else: handle_prompt(params)
   end
 
-  def handle_event(%{"event" => "notification"} = params) do
+  defp process_event(%{"event" => "notification"} = params) do
     if TerminalOutput.idle_notification?(params), do: :ok, else: handle_notification(params)
   end
 
-  def handle_event(%{"event" => "session_start"} = params) do
+  defp process_event(%{"event" => "session_start"} = params) do
     session_id = params["session_id"]
     working_dir = params["working_dir"] || "unknown"
 
@@ -44,7 +56,7 @@ defmodule ClaudeNotify.EventHandler do
     :ok
   end
 
-  def handle_event(%{"event" => "stop"} = params) do
+  defp process_event(%{"event" => "stop"} = params) do
     session_id = params["session_id"]
     stop_reason = params["stop_reason"] || "unknown"
     working_dir = params["working_dir"] || "unknown"
@@ -59,7 +71,8 @@ defmodule ClaudeNotify.EventHandler do
 
     # A Stop hook can be the first event observed after this service restarts.
     # Seed/update the terminal metadata so the now-idle session remains listed.
-    update_session_tty(session_id, working_dir, opts)
+    {_, session_before_stop} = update_session_tty(session_id, working_dir, opts)
+    turn = session_before_stop.prompt_count
 
     ActivityTracker.end_session(session_id)
     TaskTracker.end_session(session_id)
@@ -71,10 +84,9 @@ defmodule ClaudeNotify.EventHandler do
       drain_transcript(
         session_id,
         transcript_path,
-        {:stop, nonempty(params["assistant_response"])}
+        {:stop, nonempty(params["assistant_response"])},
+        turn
       )
-
-    session_before_stop = SessionStore.get_session(session_id)
 
     params
     |> Map.put("assistant_response", assistant_response || "")
@@ -82,18 +94,19 @@ defmodule ClaudeNotify.EventHandler do
 
     Continuity.terminal(session_before_stop, :turn_stop)
 
-    {_action, session} = SessionStore.register_stop(session_id, stop_reason)
-    maybe_send_diff(git_diff, session_id)
+    with {:idle, session} <- SessionStore.stop_turn(session_id, turn, stop_reason) do
+      maybe_send_diff(git_diff, session_id)
 
-    if delivered_messages == [] and stop_reason in @failure_reasons do
-      message = MessageFormatter.session_stopped_compact(session)
-      notify_and_register(message, session_id)
+      if delivered_messages == [] and stop_reason in @failure_reasons do
+        message = MessageFormatter.session_stopped_compact(session)
+        notify_and_register(message, session_id)
+      end
     end
 
     Dashboard.refresh()
   end
 
-  def handle_event(%{"event" => "session_end"} = params) do
+  defp process_event(%{"event" => "session_end"} = params) do
     session_id = params["session_id"]
     session = SessionStore.get_session(session_id)
     MemoryCapture.terminal(params, session)
@@ -105,7 +118,7 @@ defmodule ClaudeNotify.EventHandler do
     :ok
   end
 
-  def handle_event(%{"event" => "tool_use"} = params) do
+  defp process_event(%{"event" => "tool_use"} = params) do
     session_id = params["session_id"]
     tool_name = params["tool_name"] || "unknown"
     tool_input = params["tool_input"] || ""
@@ -130,7 +143,7 @@ defmodule ClaudeNotify.EventHandler do
     :ok
   end
 
-  def handle_event(params) do
+  defp process_event(params) do
     Logger.warning("Unknown event: #{inspect(params["event"])}")
     {:error, :unknown_event}
   end
@@ -288,6 +301,10 @@ defmodule ClaudeNotify.EventHandler do
     SessionStore.update_session_metadata(session_id, working_dir, opts)
   end
 
+  defp sanitize_opts(%{"transcript_path" => path} = opts) do
+    Map.put(opts, "transcript_path", ClaudeNotify.PathSafety.sanitize_transcript_path(path))
+  end
+
   defp sanitize_opts(opts), do: opts
 
   defp notify_and_register(message, session_id) do
@@ -411,35 +428,22 @@ defmodule ClaudeNotify.EventHandler do
     end
   end
 
-  defp drain_transcript(session_id, transcript_path, phase \\ :progress) do
+  defp drain_transcript(session_id, transcript_path, phase \\ :progress, turn \\ nil) do
     path = resolve_transcript_path(transcript_path, session_id)
     session = SessionStore.get_session(session_id) || %{}
     cursor = if session[:transcript_cursor_path] == path, do: session[:transcript_cursor]
 
-    {messages, checkpoint} =
-      case TranscriptReader.assistant_messages_since(path, cursor) do
-        {:ok, messages, next_cursor} -> {messages, {path, next_cursor}}
+    {entries, checkpoint} =
+      case TranscriptReader.entries_since(path, cursor) do
+        {:ok, entries, next_cursor} -> {entries, {path, next_cursor}}
         :error -> {[], nil}
       end
 
-    # The Stop payload is authoritative when present. Record it together with
-    # the transcript so a single turn never fans out into competing answers.
-    {texts, delivery} =
-      case phase do
-        :progress -> {messages, :history}
-        {:stop, response} -> {messages ++ List.wrap(response), :final}
-      end
+    {response, accepted} =
+      SessionStore.stage(session_id, turn || session[:prompt_count], checkpoint, entries, phase)
 
-    delivery = if TerminalOutput.verbose?(), do: :live, else: delivery
-
-    accepted =
-      case SessionStore.record_transcript(session_id, checkpoint, texts, delivery) do
-        {:ok, accepted} -> accepted
-        {:error, :not_found} -> []
-      end
-
-    Enum.each(accepted, &notify_agent_response(&1, session_id))
-    {List.last(texts), accepted}
+    if accepted != [], do: ClaudeNotify.Delivery.dispatch(session_id)
+    {response, accepted}
   end
 
   defp nonempty(text) when is_binary(text) do
@@ -451,36 +455,10 @@ defmodule ClaudeNotify.EventHandler do
 
   defp nonempty(_text), do: nil
 
-  defp notify_agent_response(text, session_id) do
-    message = MessageFormatter.agent_response_html(text, session_engine(session_id))
-    notify_html_and_register(message, session_id)
-  end
-
   defp session_engine(session_id) do
     case SessionStore.get_session(session_id) do
       %{engine: engine} when engine in ["claude", "codex"] -> engine
       _ -> "claude"
-    end
-  end
-
-  defp notify_html_and_register(message, session_id) do
-    opts =
-      case SessionStore.get_prompt_message_id(session_id) do
-        mid when is_integer(mid) -> [reply_to_message_id: mid]
-        _ -> []
-      end
-
-    case Telegram.send_html_with_retry(message, opts) do
-      {:ok, %{"result" => %{"message_id" => mid}}} ->
-        SessionStore.register_message(mid, session_id)
-        :ok
-
-      {:ok, _} ->
-        :ok
-
-      {:error, reason} ->
-        Logger.warning("Telegram HTML send failed: #{inspect(reason)}", session_id: session_id)
-        {:error, reason}
     end
   end
 

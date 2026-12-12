@@ -310,6 +310,7 @@ defmodule ClaudeNotify.JobRunner do
               :exit_status,
               :stderr_to_stdout,
               args: args,
+              env: ClaudeNotify.ChildEnvironment.port([], :engine),
               cd: cwd
             ])
 

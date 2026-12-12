@@ -50,23 +50,42 @@ defmodule ClaudeNotify.PreviewCommand do
   end
 
   defp phoenix_command(worktree, port) do
-    if File.exists?(Path.join(worktree, "mix.exs")) do
+    with {:ok, mix} <- File.read(Path.join(worktree, "mix.exs")),
+         true <- Regex.match?(~r/\{\s*:phoenix\s*,/, mix) do
       build("mix", ["phx.server"], port, :phoenix)
     else
-      :error
+      _ -> :error
     end
   end
 
+  # Serve only a dedicated build directory. The handler also rejects
+  # symlinks added after startup, hidden paths and directory listings.
   defp static_command(worktree, port) do
-    if File.exists?(Path.join(worktree, "index.html")) do
-      build(
-        "python3",
-        ["-m", "http.server", Integer.to_string(port), "--bind", @host],
-        port,
-        :static_html
-      )
+    root =
+      Enum.find_value(~w(dist build public), fn dir ->
+        path = Path.join(worktree, dir)
+
+        if match?({:ok, %{type: :directory}}, File.lstat(path)) and
+             match?({:ok, %{type: :regular}}, File.lstat(Path.join(path, "index.html"))),
+           do: path
+      end)
+
+    with path when is_binary(path) <- root,
+         {:ok, command} <-
+           build(
+             "python3",
+             [
+               "-I",
+               Application.app_dir(:claude_notify, "priv/preview_static.py"),
+               Integer.to_string(port)
+             ],
+             port,
+             :static_html
+           ) do
+      {:ok, Map.put(command, :cwd, path)}
     else
-      :error
+      nil -> :error
+      error -> error
     end
   end
 

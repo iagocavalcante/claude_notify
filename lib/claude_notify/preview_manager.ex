@@ -40,12 +40,17 @@ defmodule ClaudeNotify.PreviewManager do
       :tailscale_https_port,
       :tailscale_remote_port,
       :started_at,
-      :expires_at
+      :expires_at,
+      :revision,
+      status: :active,
+      retries: 0
     ]
   end
 
   defstruct previews: %{},
             next_id: 1,
+            tasks: %{},
+            owner: nil,
             config: %{},
             clients: %{cloudflare: CloudflareClient, tailscale: TailscaleClient},
             path: nil
@@ -78,8 +83,12 @@ defmodule ClaudeNotify.PreviewManager do
           tailscale: TailscaleClient
         }
 
+    {previews, next_id} = load(path)
+
     state = %__MODULE__{
-      previews: load(path),
+      previews: previews,
+      next_id: next_id,
+      owner: self(),
       config: config,
       clients: clients,
       path: path
@@ -90,133 +99,266 @@ defmodule ClaudeNotify.PreviewManager do
 
   @impl true
   def handle_continue(:cleanup_stale, state) do
-    if configured?(state) do
-      Enum.each(state.previews, fn {_id, preview} ->
-        cleanup_provider(preview, state)
-      end)
-
-      state = %{state | previews: %{}}
-      persist(state)
-      {:noreply, state}
-    else
-      {:noreply, state}
-    end
+    {:noreply, Enum.reduce(Map.keys(state.previews), state, &remove(&2, &1, nil))}
   end
 
   @impl true
-  def handle_call(:enabled?, _from, state), do: {:reply, configured?(state), state}
+  def handle_call(:enabled?, _, state), do: {:reply, configured?(state), state}
 
-  def handle_call(:list, _from, state) do
-    previews = state.previews |> Map.values() |> Enum.sort_by(& &1.id)
-    {:reply, previews, state}
+  def handle_call(:list, _, state) do
+    {:reply, state.previews |> Map.values() |> Enum.sort_by(& &1.id), state}
   end
 
-  def handle_call({:start_preview, job, requested_provider}, _from, state) do
+  def handle_call({:checkpoint, id, attrs}, _, state) do
+    allowed = [
+      :provider,
+      :access,
+      :tunnel_id,
+      :dns_record_id,
+      :access_app_id,
+      :access_policy_id,
+      :tailscale_mode,
+      :tailscale_https_port,
+      :tailscale_remote_port
+    ]
+
+    preview = struct!(Map.fetch!(state.previews, id), Map.take(attrs, allowed))
+    {:reply, :ok, save(state, preview)}
+  end
+
+  def handle_call({:start_preview, job, requested}, from, state) do
     case existing_for_job(state, job.id) do
       nil ->
-        case launch_preview(job, requested_provider, state) do
-          {:ok, preview} ->
-            Process.send_after(
-              self(),
-              {:expire, preview.id},
-              max((preview.expires_at - System.system_time(:second)) * 1_000, 0)
-            )
+        if Enum.any?(state.tasks, fn {_, op} -> op.kind == :launch end) do
+          {:reply, {:error, :provisioning_busy}, state}
+        else
+          id = state.next_id
 
-            new_state = %{
-              state
-              | previews: Map.put(state.previews, preview.id, preview),
-                next_id: preview.id + 1
-            }
+          preview = %Preview{
+            id: id,
+            job_id: job.id,
+            worktree_path: job.worktree_path,
+            project: job.project,
+            status: :starting,
+            started_at: System.system_time(:second)
+          }
 
-            persist(new_state)
-            refresh_dashboard()
-            {:reply, {:ok, public_preview(preview)}, new_state}
+          next = save(%{state | next_id: id + 1}, preview)
 
-          {:error, reason} ->
-            {:reply, {:error, reason}, state}
+          task =
+            Task.Supervisor.async_nolink(ClaudeNotify.Background, fn ->
+              launch_preview(job, requested, state)
+            end)
+
+          {:noreply, put_in(next.tasks[task.ref], %{kind: :launch, id: id, from: from})}
         end
 
-      preview ->
-        {:reply, {:ok, public_preview(preview)}, state}
+      %{status: :active} = preview ->
+        task =
+          Task.Supervisor.async_nolink(ClaudeNotify.Background, fn ->
+            with {:ok, provider, _, cfg} <- requested_provider(state, requested),
+                 true <- provider == preview.provider and policy(provider, cfg) == preview.access,
+                 true <-
+                   preview.worktree_path == job.worktree_path and
+                     preview.revision == revision(job.worktree_path) do
+              :reuse
+            else
+              false -> {:error, :preview_conflict}
+              error -> error
+            end
+          end)
+
+        {:noreply, put_in(state.tasks[task.ref], %{kind: :reuse, id: preview.id, from: from})}
+
+      _ ->
+        {:reply, {:error, :preview_busy}, state}
     end
   end
 
-  def handle_call({:stop_preview, preview_id}, _from, state) do
-    case Map.get(state.previews, preview_id) do
+  def handle_call({:stop_preview, id}, from, state) do
+    case state.previews[id] do
       nil ->
         {:reply, {:error, :not_found}, state}
 
-      preview ->
-        cleanup_preview(preview, state)
-        new_state = %{state | previews: Map.delete(state.previews, preview_id)}
-        persist(new_state)
-        refresh_dashboard()
-        {:reply, {:ok, public_preview(preview)}, new_state}
+      %{status: :starting} = preview ->
+        {:reply, {:error, :cleanup_pending}, save(state, %{preview | status: :cancelling})}
+
+      _ ->
+        {:noreply, remove(state, id, from)}
     end
   end
 
   @impl true
-  def handle_info({:expire, preview_id}, state) do
-    case Map.get(state.previews, preview_id) do
-      nil ->
-        {:noreply, state}
+  def handle_info({:expire, id}, state), do: {:noreply, remove(state, id, nil)}
 
-      preview ->
-        cleanup_preview(preview, state)
-        new_state = %{state | previews: Map.delete(state.previews, preview_id)}
-        persist(new_state)
-        refresh_dashboard()
-        {:noreply, new_state}
-    end
-  end
-
-  def handle_info({port, {:exit_status, status}}, state) do
+  def handle_info({port, {:exit_status, _}}, state) when is_port(port) do
     case find_by_port(state.previews, port) do
-      nil ->
-        {:noreply, state}
-
-      preview ->
-        Logger.warning(
-          "PreviewManager: preview #{preview.id} process exited with status #{status}; cleaning up"
-        )
-
-        cleanup_preview(preview, state, port)
-        new_state = %{state | previews: Map.delete(state.previews, preview.id)}
-        persist(new_state)
-        refresh_dashboard()
-        {:noreply, new_state}
+      nil -> {:noreply, state}
+      preview -> {:noreply, remove(state, preview.id, nil)}
     end
   end
 
-  def handle_info({_port, {:data, _data}}, state), do: {:noreply, state}
-  def handle_info(_message, state), do: {:noreply, state}
+  def handle_info({ref, result}, state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    {:noreply, finish(state, ref, result)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, state),
+    do: {:noreply, finish(state, ref, {:error, :worker_failed})}
+
+  def handle_info(_, state), do: {:noreply, state}
 
   @impl true
-  def terminate(_reason, state) do
-    Enum.each(state.previews, fn {_id, preview} -> cleanup_preview(preview, state) end)
+  def terminate(_, state) do
+    Enum.each(state.previews, fn {_, preview} -> stop_ports(preview, nil) end)
     :ok
   end
 
-  defp launch_preview(job, requested_provider, state) do
+  defp save(state, preview) do
+    next = put_in(state.previews[preview.id], preview)
+    persist(next)
+    refresh_dashboard()
+    next
+  end
+
+  defp remove(state, id, from) do
+    preview = state.previews[id]
+
+    busy =
+      Enum.any?(state.tasks, fn {_, op} -> op.id == id and op.kind in [:cleanup, :launch] end)
+
+    cond do
+      is_nil(preview) or busy ->
+        if from, do: GenServer.reply(from, {:error, :cleanup_pending})
+        state
+
+      true ->
+        stop_ports(preview, nil)
+
+        next =
+          save(state, %{preview | status: :cleanup_pending, origin_port: nil, tunnel_port: nil})
+
+        task =
+          Task.Supervisor.async_nolink(ClaudeNotify.Background, fn ->
+            cleanup_provider(preview, state)
+          end)
+
+        put_in(next.tasks[task.ref], %{kind: :cleanup, id: id, from: from})
+    end
+  end
+
+  defp finish(state, ref, result) do
+    {op, tasks} = Map.pop!(state.tasks, ref)
+    state = %{state | tasks: tasks}
+    current = state.previews[op.id]
+
+    case {op.kind, result} do
+      {:reuse, :reuse} when current != nil and current.status == :active ->
+        GenServer.reply(op.from, {:ok, public_preview(current)})
+        state
+
+      {:reuse, result} ->
+        GenServer.reply(op.from, if(result == :reuse, do: {:error, :not_found}, else: result))
+        state
+
+      {:launch, {:ok, preview}} ->
+        if current.status == :cancelling or is_nil(Port.info(preview.origin_port)) do
+          GenServer.reply(op.from, {:error, :cancelled})
+          remove(save(state, preview), preview.id, nil)
+        else
+          Process.send_after(
+            self(),
+            {:expire, preview.id},
+            max(preview.expires_at - System.system_time(:second), 0) * 1000
+          )
+
+          next = save(state, preview)
+          GenServer.reply(op.from, {:ok, public_preview(preview)})
+          next
+        end
+
+      {:launch, error} ->
+        GenServer.reply(op.from, error)
+
+        if current.tunnel_id || current.tailscale_https_port,
+          do: remove(state, op.id, nil),
+          else: forget(state, op.id)
+
+      {:cleanup, :ok} ->
+        next = forget(state, op.id)
+        if op.from, do: GenServer.reply(op.from, {:ok, public_preview(current)})
+        next
+
+      {:cleanup, _} ->
+        if op.from, do: GenServer.reply(op.from, {:error, :cleanup_pending})
+        delay = min(900, 5 * Integer.pow(2, min(8, current.retries)))
+        Process.send_after(self(), {:expire, op.id}, delay * 1000)
+        Logger.warning("Preview #{op.id} removal pending, retrying in #{delay}s")
+        save(state, %{current | retries: current.retries + 1})
+    end
+  end
+
+  defp forget(state, id) do
+    next = %{state | previews: Map.delete(state.previews, id)}
+    persist(next)
+    refresh_dashboard()
+    next
+  end
+
+  defp policy(:cloudflare, _), do: :otp
+
+  defp policy(:tailscale, config),
+    do: if(tailscale_mode(config) == :funnel, do: :public, else: :tailnet)
+
+  defp requested_provider(state, requested) do
+    selected = if requested == :confirmed_funnel, do: :tailscale, else: requested
+
+    with {:ok, provider, _, config} = result <- resolve_provider(state, selected) do
+      if policy(provider, config) == :public and requested != :confirmed_funnel,
+        do: {:error, :confirm_public},
+        else: result
+    end
+  end
+
+  defp revision(path) do
+    case System.cmd("git", ["rev-parse", "HEAD"], cd: path, stderr_to_stdout: true) do
+      {sha, 0} -> String.trim(sha)
+      _ -> nil
+    end
+  end
+
+  defp launch_preview(job, requested, state) do
+    checkpoint = fn attrs -> GenServer.call(state.owner, {:checkpoint, state.next_id, attrs}) end
+
     with :ok <- validate_job(job),
-         {:ok, provider, client, provider_config} <-
-           resolve_provider(state, requested_provider),
+         {:ok, provider, client, config} <- requested_provider(state, requested),
+         :ok <- checkpoint.(%{provider: provider, access: policy(provider, config)}),
          {:ok, local_port} <- available_port(state.config),
          {:ok, command} <- PreviewCommand.resolve(job.worktree_path, local_port),
-         {:ok, origin_port} <- open_origin(command, job.worktree_path),
-         :ok <- wait_for_origin(origin_port, local_port, @origin_attempts) do
-      provision_preview(
-        job,
-        state,
-        provider,
-        client,
-        provider_config,
-        local_port,
-        command,
-        origin_port
-      )
-    else
-      {:error, reason} -> {:error, reason}
+         {:ok, origin} <- open_origin(command, job.worktree_path) do
+      result =
+        with :ok <- wait_for_origin(origin, local_port, @origin_attempts),
+             {:ok, preview} <-
+               provision_preview(
+                 job,
+                 state,
+                 provider,
+                 client,
+                 Map.put(config, :checkpoint, checkpoint),
+                 local_port,
+                 command,
+                 origin
+               ) do
+          for port <- [origin, preview.tunnel_port], is_port(port) do
+            Port.connect(port, state.owner)
+            Process.unlink(port)
+          end
+
+          {:ok, %{preview | revision: revision(job.worktree_path)}}
+        end
+
+      if match?({:error, _}, result), do: close_port(origin)
+      result
     end
   end
 
@@ -260,7 +402,7 @@ defmodule ClaudeNotify.PreviewManager do
          job,
          state,
          provider,
-         client,
+         _client,
          provider_config,
          local_port,
          command,
@@ -268,6 +410,8 @@ defmodule ClaudeNotify.PreviewManager do
          requested_hostname,
          resources
        ) do
+    provider_config.checkpoint.(resources)
+
     case open_connector(provider, provider_config, resources) do
       {:ok, connector_port} ->
         now = System.system_time(:second)
@@ -302,7 +446,6 @@ defmodule ClaudeNotify.PreviewManager do
 
       {:error, reason} ->
         close_port(origin_port)
-        client.cleanup(provider_config, resources)
         {:error, reason}
     end
   end
@@ -470,14 +613,11 @@ defmodule ClaudeNotify.PreviewManager do
 
   defp open_origin(command, worktree) do
     port =
-      Port.open({:spawn_executable, command.executable}, [
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
+      ClaudeNotify.ChildEnvironment.preview_process(command.executable,
         args: command.args,
-        cd: worktree,
-        env: port_env(command.env)
-      ])
+        cd: Map.get(command, :cwd, worktree),
+        env: ClaudeNotify.ChildEnvironment.port(command.env, :preview)
+      )
 
     {:ok, port}
   rescue
@@ -491,7 +631,7 @@ defmodule ClaudeNotify.PreviewManager do
       is_nil(Port.info(origin_port)) ->
         {:error, :origin_exited}
 
-      tcp_ready?(local_port) ->
+      http_ready?(local_port) ->
         :ok
 
       true ->
@@ -500,26 +640,25 @@ defmodule ClaudeNotify.PreviewManager do
     end
   end
 
-  defp tcp_ready?(port) do
-    case :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 200) do
-      {:ok, socket} ->
-        :gen_tcp.close(socket)
-        true
-
-      {:error, _} ->
-        false
+  defp http_ready?(port) do
+    case Req.get("http://127.0.0.1:#{port}/",
+           redirect: false,
+           retry: false,
+           receive_timeout: 750,
+           connect_options: [timeout: 250],
+           decode_body: false
+         ) do
+      {:ok, %{status: status}} -> status in 200..399 or status in [401, 403, 404]
+      _ -> false
     end
   end
 
   defp open_tunnel(executable, token) do
     port =
-      Port.open({:spawn_executable, executable}, [
-        :binary,
-        :exit_status,
-        :stderr_to_stdout,
+      ClaudeNotify.ChildEnvironment.preview_process(executable,
         args: ["tunnel", "--no-autoupdate", "run"],
-        env: port_env([{"TUNNEL_TOKEN", token}])
-      ])
+        env: ClaudeNotify.ChildEnvironment.port([{"TUNNEL_TOKEN", token}], :preview)
+      )
 
     Process.sleep(500)
 
@@ -544,25 +683,16 @@ defmodule ClaudeNotify.PreviewManager do
     end)
   end
 
-  defp cleanup_preview(preview, state, already_closed \\ nil) do
-    stop_ports(preview, already_closed)
-    cleanup_provider(preview, state)
-  end
-
   defp cleanup_provider(preview, state) do
-    provider = Map.get(preview, :provider) || :cloudflare
-    client = Map.get(state.clients, provider)
+    provider = preview.provider || :cloudflare
+    client = state.clients[provider]
     config = provider_config(state.config, provider)
 
-    if client && client.configured?(config) do
-      client.cleanup(config, preview)
-    else
-      Logger.warning(
-        "PreviewManager: provider #{inspect(provider)} is unavailable during cleanup"
-      )
+    cond do
+      is_nil(preview.provider) -> :ok
+      client && client.configured?(config) -> client.cleanup(config, preview)
+      true -> {:error, :provider_unavailable}
     end
-
-    :ok
   end
 
   defp stop_ports(preview, already_closed) do
@@ -578,12 +708,6 @@ defmodule ClaudeNotify.PreviewManager do
     :ok
   rescue
     ArgumentError -> :ok
-  end
-
-  defp port_env(env) do
-    Enum.map(env, fn {key, value} ->
-      {String.to_charlist(key), String.to_charlist(value)}
-    end)
   end
 
   defp refresh_dashboard do
@@ -603,26 +727,36 @@ defmodule ClaudeNotify.PreviewManager do
         {id, public_preview(preview)}
       end)
 
-    data = :erlang.term_to_binary(%{previews: previews})
+    data = :erlang.term_to_binary(%{previews: previews, next_id: state.next_id})
     File.mkdir_p!(Path.dirname(state.path))
     tmp = state.path <> ".tmp"
     File.write!(tmp, data)
+    File.chmod!(tmp, 0o600)
     File.rename!(tmp, state.path)
     :ok
   end
 
-  defp load(nil), do: %{}
+  defp load(nil), do: {%{}, 1}
 
   defp load(path) do
-    with true <- File.exists?(path),
-         {:ok, binary} <- File.read(path),
-         %{previews: previews} <- :erlang.binary_to_term(binary, [:safe]) do
-      previews
-    else
-      _ -> %{}
+    case File.read(path) do
+      {:error, :enoent} ->
+        {%{}, 1}
+
+      {:ok, binary} ->
+        Code.ensure_loaded!(PreviewCommand)
+        %{previews: entries} = data = :erlang.binary_to_term(binary, [:safe])
+
+        previews =
+          Map.new(entries, fn {id, item} ->
+            {id, struct(Preview, Map.delete(item, :__struct__))}
+          end)
+
+        {previews, Map.get(data, :next_id, Enum.max([0 | Map.keys(previews)]) + 1)}
+
+      _ ->
+        raise "Could not read preview journal"
     end
-  rescue
-    ArgumentError -> %{}
   end
 
   defp default_path do

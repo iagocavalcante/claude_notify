@@ -58,7 +58,8 @@ defmodule ClaudeNotify.ProjectScope do
   @doc "Resolves a cwd through the supervised registry snapshot."
   @spec resolve(String.t()) :: {:ok, Scope.t()} | {:error, resolve_error()}
   def resolve(cwd) do
-    safe_call({:resolve, cwd})
+    with catalog when is_list(catalog) <- safe_call(:catalog),
+         do: resolve_with_catalog(cwd, catalog)
   end
 
   @doc "Pure resolver using an explicit registry."
@@ -71,7 +72,7 @@ defmodule ClaudeNotify.ProjectScope do
   @doc "Resolves a registered canonical name or alias through the supervised snapshot."
   @spec for_project(String.t()) :: {:ok, Scope.t()} | {:error, resolve_error()}
   def for_project(name) do
-    safe_call({:for_project, name})
+    with %ProjectRegistry{} = registry <- safe_call(:registry), do: for_project(registry, name)
   end
 
   @doc "Pure project-name resolver using an explicit registry."
@@ -80,7 +81,11 @@ defmodule ClaudeNotify.ProjectScope do
   def for_project(%ProjectRegistry{} = registry, name) when is_binary(name) do
     with {:ok, %{name: canonical_name, path: path}} <- ProjectRegistry.resolve(registry, name),
          {:ok, git} <- git_identity(path) do
-      {:ok, scope(canonical_name, git, git, git.worktree_root)}
+      if physical_path(path) == git.worktree_root do
+        {:ok, scope(canonical_name, git, git, git.worktree_root)}
+      else
+        {:error, :not_git_repository}
+      end
     end
   end
 
@@ -110,29 +115,81 @@ defmodule ClaudeNotify.ProjectScope do
 
   # -- GenServer --
 
+  def status(server \\ __MODULE__), do: GenServer.call(server, :status)
+  def await_registry(server \\ __MODULE__), do: GenServer.call(server, :await_registry, :infinity)
+
   @impl true
   def init(opts) do
-    registry = Keyword.get_lazy(opts, :registry, &ProjectRegistry.load/0)
-    {:ok, state_for(registry)}
+    if opts[:async] do
+      send(self(), :refresh)
+
+      {:ok,
+       %{
+         registry: %ProjectRegistry{},
+         catalog: [],
+         status: :warming,
+         waiters: [],
+         task: nil,
+         loader: Keyword.get(opts, :loader, &ProjectRegistry.load/0)
+       }}
+    else
+      registry = Keyword.get_lazy(opts, :registry, &ProjectRegistry.load/0)
+      {:ok, Map.merge(state_for(registry), %{status: :ready, waiters: [], task: nil})}
+    end
   end
 
   @impl true
-  def handle_call({:resolve, cwd}, _from, state) do
-    {:reply, resolve_with_catalog(cwd, state.catalog), state}
+  def handle_info(:refresh, %{task: nil} = state) do
+    loader = state.loader
+    task = Task.Supervisor.async_nolink(ClaudeNotify.Background, fn -> state_for(loader.()) end)
+    {:noreply, %{state | task: task.ref}}
+  end
+
+  def handle_info({ref, snapshot}, %{task: ref} = state) do
+    Process.demonitor(ref, [:flush])
+    Process.send_after(self(), :refresh, :timer.minutes(15))
+    {:noreply, install(state, snapshot)}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{task: ref} = state) do
+    Process.send_after(self(), :refresh, 30_000)
+    {:noreply, %{state | status: :stale, task: nil}}
+  end
+
+  def handle_info(:refresh, state), do: {:noreply, state}
+  def handle_info({ref, _}, state) when is_reference(ref), do: {:noreply, state}
+  def handle_info({:DOWN, _, :process, _, _}, state), do: {:noreply, state}
+
+  defp install(state, snapshot) do
+    Enum.each(state.waiters, &GenServer.reply(&1, snapshot.registry))
+
+    %{
+      state
+      | registry: snapshot.registry,
+        catalog: snapshot.catalog,
+        status: :ready,
+        task: nil,
+        waiters: []
+    }
   end
 
   @impl true
-  def handle_call({:for_project, name}, _from, state) do
-    {:reply, for_project(state.registry, name), state}
-  end
+  def handle_call(:status, _, state), do: {:reply, state.status, state}
 
-  @impl true
-  def handle_call(:registry, _from, state), do: {:reply, state.registry, state}
+  def handle_call(:await_registry, _, %{status: :ready} = state),
+    do: {:reply, state.registry, state}
 
-  @impl true
-  def handle_call({:reload, registry}, _from, _state) do
-    {:reply, :ok, state_for(registry)}
-  end
+  def handle_call(:await_registry, from, state),
+    do: {:noreply, %{state | waiters: [from | state.waiters]}}
+
+  def handle_call(:catalog, _, %{status: :warming} = state),
+    do: {:reply, {:error, :resolver_unavailable}, state}
+
+  def handle_call(:catalog, _, state), do: {:reply, state.catalog, state}
+  def handle_call(:registry, _, state), do: {:reply, state.registry, state}
+
+  def handle_call({:reload, registry}, _, state),
+    do: {:reply, :ok, install(state, state_for(registry))}
 
   # -- Resolution --
 
@@ -212,17 +269,12 @@ defmodule ClaudeNotify.ProjectScope do
   defp validate_cwd(_cwd), do: {:error, :invalid_cwd}
 
   defp git_identity(path) do
-    with {:ok, worktree_root} <- git_value(path, ["rev-parse", "--show-toplevel"]),
-         {:ok, common_dir} <- git_value(path, ["rev-parse", "--git-common-dir"]) do
-      canonical_cwd = physical_path(path)
-      canonical_worktree = physical_path(worktree_root)
-
-      canonical_common =
-        common_dir
-        |> expand_git_path(canonical_cwd)
-        |> physical_path()
-
-      {:ok, %{worktree_root: canonical_worktree, common_dir: canonical_common}}
+    with {:ok, output} <- git_value(path, ["rev-parse", "--show-toplevel", "--git-common-dir"]),
+         [root, common] <- String.split(output, "\n"),
+         cwd when is_binary(cwd) <- physical_path(path),
+         worktree when is_binary(worktree) <- physical_path(root),
+         common_dir when is_binary(common_dir) <- physical_path(Path.expand(common, cwd)) do
+      {:ok, %{worktree_root: worktree, common_dir: common_dir}}
     else
       _ -> {:error, :not_git_repository}
     end
@@ -237,18 +289,5 @@ defmodule ClaudeNotify.ProjectScope do
     _ -> {:error, :git_failed}
   end
 
-  defp expand_git_path(path, worktree_root) do
-    if Path.type(path) == :absolute, do: path, else: Path.expand(path, worktree_root)
-  end
-
-  # `pwd -P` provides the same physical-path semantics as Git on macOS,
-  # including the `/tmp` -> `/private/tmp` ancestor symlink.
-  defp physical_path(path) do
-    case System.cmd("pwd", ["-P"], cd: path, stderr_to_stdout: true) do
-      {output, 0} -> String.trim(output)
-      _ -> Path.expand(path)
-    end
-  rescue
-    _ -> Path.expand(path)
-  end
+  defp physical_path(path), do: ClaudeNotify.PathSafety.physical_path(path)
 end

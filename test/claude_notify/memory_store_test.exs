@@ -121,14 +121,69 @@ defmodule ClaudeNotify.MemoryStoreTest do
     assert Enum.map(MemoryStore.list(store), & &1.body) == ["a3", "b1", "b2"]
   end
 
+  test "retention indexes survive checkpoints and isolate identical session IDs by project", %{
+    tmp_dir: dir
+  } do
+    opts = [
+      name: nil,
+      path: Path.join(dir, "scopes.dat"),
+      max_per_session: 2,
+      max_per_project: 2,
+      max_ingest_keys: 1
+    ]
+
+    write = fn store, project, session, key ->
+      MemoryStore.ingest(
+        store,
+        attrs(dir, %{
+          project_scope: scope(dir, project),
+          session_id: session,
+          ingest_key: key,
+          body: key
+        })
+      )
+    end
+
+    {:ok, store} = MemoryStore.start_link(opts)
+    assert {:ok, :inserted, _} = write.(store, "one", "s", "a")
+    assert {:ok, :inserted, _} = write.(store, "two", "s", "b")
+    assert {:ok, :duplicate, _} = write.(store, "one", "s", "a")
+    assert {:ok, :inserted, _} = write.(store, "one", "s", "c")
+    GenServer.stop(store)
+    restored = start_supervised!({MemoryStore, opts})
+    assert {:ok, :inserted, _} = write.(restored, "one", "t", "d")
+    assert {:ok, :inserted, _} = write.(restored, "one", "s", "e")
+    assert Enum.map(MemoryStore.list(restored), & &1.body) == ["b", "d", "e"]
+
+    assert Enum.map(MemoryStore.list(restored, project_id: "one", session_id: "s"), & &1.body) ==
+             ["e"]
+  end
+
+  test "the journal recovers an uncheckpointed insert after a crash", %{tmp_dir: dir} do
+    path = Path.join(dir, "raw.dat")
+    {:ok, store} = MemoryStore.start_link(name: nil, path: path)
+    assert {:ok, :inserted, _} = MemoryStore.ingest(store, attrs(dir))
+    before = File.read!(path)
+    next = attrs(dir, %{ingest_key: "event-2", body: "next"})
+    assert {:ok, :inserted, _} = MemoryStore.ingest(store, next)
+    assert File.read!(path) == before
+    Process.unlink(store)
+    ref = Process.monitor(store)
+    Process.exit(store, :kill)
+    assert_receive {:DOWN, ^ref, _, _, _}, 2000
+    {:ok, restored} = MemoryStore.start_link(name: nil, path: path)
+    assert MemoryStore.count(restored) == 2
+    assert {:ok, :duplicate, _} = MemoryStore.ingest(restored, next)
+    GenServer.stop(restored)
+  end
+
   test "persists observations and replay keys across restart", %{tmp_dir: tmp_dir} do
     path = Path.join(tmp_dir, "memory.dat")
     {:ok, store} = MemoryStore.start_link(name: nil, path: path)
     assert {:ok, :inserted, inserted} = MemoryStore.ingest(store, attrs(tmp_dir))
     GenServer.stop(store)
 
-    {:ok, restored} = MemoryStore.start_link(name: nil, path: path)
-    on_exit(fn -> if Process.alive?(restored), do: GenServer.stop(restored) end)
+    restored = start_supervised!({MemoryStore, name: nil, path: path})
 
     assert [%Observation{id: id}] = MemoryStore.list(restored)
     assert id == inserted.id
@@ -143,8 +198,7 @@ defmodule ClaudeNotify.MemoryStoreTest do
   test "unsupported schema fails closed until explicitly cleared", %{tmp_dir: tmp_dir} do
     path = Path.join(tmp_dir, "future.dat")
     File.write!(path, :erlang.term_to_binary(%{schema_version: 99}))
-    {:ok, store} = MemoryStore.start_link(name: nil, path: path)
-    on_exit(fn -> if Process.alive?(store), do: GenServer.stop(store) end)
+    store = start_supervised!({MemoryStore, name: nil, path: path})
 
     assert MemoryStore.list(store) == []
 
@@ -158,8 +212,7 @@ defmodule ClaudeNotify.MemoryStoreTest do
   test "corrupt persisted state fails closed without being overwritten", %{tmp_dir: tmp_dir} do
     path = Path.join(tmp_dir, "corrupt.dat")
     File.write!(path, "not an Erlang term")
-    {:ok, store} = MemoryStore.start_link(name: nil, path: path)
-    on_exit(fn -> if Process.alive?(store), do: GenServer.stop(store) end)
+    store = start_supervised!({MemoryStore, name: nil, path: path})
 
     assert MemoryStore.list(store) == []
 
@@ -183,10 +236,10 @@ defmodule ClaudeNotify.MemoryStoreTest do
     blocked = Path.join(tmp_dir, "blocked")
     File.write!(blocked, "not a directory")
 
-    {:ok, failing_store} =
-      MemoryStore.start_link(name: nil, path: Path.join(blocked, "memory.dat"))
-
-    on_exit(fn -> if Process.alive?(failing_store), do: GenServer.stop(failing_store) end)
+    failing_store =
+      start_supervised!({MemoryStore, name: nil, path: Path.join(blocked, "memory.dat")},
+        id: :failing
+      )
 
     assert {:error, {:persist_failed, _reason}} =
              MemoryStore.ingest(failing_store, attrs(tmp_dir))

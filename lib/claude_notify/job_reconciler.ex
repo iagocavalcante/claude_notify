@@ -33,6 +33,15 @@ defmodule ClaudeNotify.JobReconciler do
 
   @default_retention_seconds 60 * 60 * 24 * 7
 
+  # Capture IDs synchronously before the dispatcher can accept the first launch.
+  def start_link(_) do
+    inherited = JobStore.list(status: :running)
+    Task.start_link(fn -> run(inherited: inherited, boot: true) end)
+  end
+
+  def child_spec(opts),
+    do: %{id: __MODULE__, start: {__MODULE__, :start_link, [opts]}, restart: :temporary}
+
   @doc """
   Runs the full reconciliation pass described in the moduledoc.
 
@@ -50,10 +59,21 @@ defmodule ClaudeNotify.JobReconciler do
   def run(opts \\ []) do
     job_store = Keyword.get(opts, :job_store, JobStore)
     telegram = Keyword.get(opts, :telegram, Telegram)
-    registry = Keyword.get_lazy(opts, :project_registry, fn -> ProjectRegistry.load() end)
+
+    inherited =
+      Keyword.get_lazy(opts, :inherited, fn -> JobStore.list(job_store, status: :running) end)
+
     retention_seconds = Keyword.get(opts, :retention_seconds, configured_retention_seconds())
 
-    interrupted = reconcile_interrupted_jobs(job_store, telegram)
+    interrupted = reconcile_interrupted_jobs(job_store, telegram, inherited)
+
+    registry =
+      Keyword.get_lazy(opts, :project_registry, fn ->
+        if opts[:boot],
+          do: ClaudeNotify.ProjectScope.await_registry(),
+          else: ProjectRegistry.load()
+      end)
+
     orphans = find_orphan_worktrees(job_store, registry)
     swept = sweep_retention(job_store, registry, retention_seconds)
 
@@ -71,15 +91,14 @@ defmodule ClaudeNotify.JobReconciler do
 
   # -- Interrupted jobs --
 
-  defp reconcile_interrupted_jobs(job_store, telegram) do
-    job_store
-    |> JobStore.list(status: :running)
+  defp reconcile_interrupted_jobs(job_store, telegram, inherited) do
+    inherited
     |> Enum.map(&interrupt_job(job_store, telegram, &1))
     |> Enum.reject(&is_nil/1)
   end
 
   defp interrupt_job(job_store, telegram, job) do
-    case JobStore.update_status(job_store, job.id, :failed, %{}) do
+    case JobStore.interrupt_if_unchanged(job_store, job) do
       {:ok, _updated} ->
         Logger.warning(
           "JobReconciler: job #{job.id} was :running at boot with no surviving process - " <>

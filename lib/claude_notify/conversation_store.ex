@@ -165,6 +165,8 @@ defmodule ClaudeNotify.ConversationStore do
             project_id: job.project_id || conversation.project_id,
             engine: job.engine,
             head_job_id: job.id,
+            pending:
+              Enum.reject(conversation.pending, &(job.turn_key != nil and &1.id == job.turn_key)),
             updated_at: now_ms()
         }
 

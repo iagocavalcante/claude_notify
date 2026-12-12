@@ -139,12 +139,15 @@ defmodule ClaudeNotify.TelegramPoller do
     pid_file = ensure_pid_lock()
     send(self(), :register_commands)
     send(self(), :poll)
+    send(self(), :recover_queued)
     Process.send_after(self(), :workspace_tick, 30_000)
-    Process.send_after(self(), {:recover_conversations, 1}, 1_000)
 
     {:ok,
      %{
-       offset: 0,
+       background: true,
+       offset:
+         WorkspaceStore.get(Keyword.get(opts, :workspace_store, WorkspaceStore), :offset) || 0,
+       poll: nil,
        selected_sessions: %{},
        selected_projects: %{},
        selected_engines: %{},
@@ -187,6 +190,50 @@ defmodule ClaudeNotify.TelegramPoller do
     {:noreply, state}
   end
 
+  def handle_info(:recover_queued, state) do
+    if ProjectScope.status() == :ready do
+      JobStore.list(state.job_store, status: :queued)
+      |> Enum.reject(& &1.schedule_key)
+      |> Enum.each(fn job ->
+        with {:ok, scope} <- ProjectScope.for_project(job.project),
+             true <- is_nil(job.project_id) or scope.id == job.project_id do
+          opts =
+            state.job_launch_opts
+            |> Keyword.merge(
+              job_store: state.job_store,
+              project_registry: registry(state),
+              job_transcript: state.job_transcript,
+              notifier: default_job_notifier(state),
+              engine_opts: [model: job.model]
+            )
+
+          parent = job.parent_job_id && JobStore.get(state.job_store, job.parent_job_id)
+
+          opts =
+            if parent do
+              resume_id = if parent.engine == job.engine, do: parent.engine_session_id
+
+              maybe_reuse_worktree(
+                Keyword.put(opts, :resume_session_id, resume_id),
+                state,
+                parent
+              )
+            else
+              opts
+            end
+
+          JobSupervisor.start_job(job, opts)
+        end
+      end)
+
+      send(self(), {:recover_conversations, 1})
+    else
+      Process.send_after(self(), :recover_queued, 2_000)
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info({:recover_conversations, attempt}, state) do
     conversations = persisted_conversations(state) |> Enum.filter(&authorized_chat?(&1.chat_id))
 
@@ -220,8 +267,18 @@ defmodule ClaudeNotify.TelegramPoller do
     {:noreply, state}
   end
 
-  def handle_info(:poll, state) do
-    case Telegram.get_updates(state.offset, @poll_timeout) do
+  def handle_info(:poll, %{poll: nil, offset: offset} = state) do
+    task = Task.async(fn -> Telegram.get_updates(offset, @poll_timeout) end)
+    {:noreply, %{state | poll: task.ref}}
+  end
+
+  def handle_info(:poll, state), do: {:noreply, state}
+
+  def handle_info({ref, result}, %{poll: ref} = state) when is_reference(ref) do
+    Process.demonitor(ref, [:flush])
+    state = %{state | poll: nil}
+
+    case result do
       {:ok, []} ->
         send(self(), :poll)
         {:noreply, %{state | attempt: 0}}
@@ -295,7 +352,9 @@ defmodule ClaudeNotify.TelegramPoller do
     Enum.reduce(updates, {state.offset, state}, fn update, {max_offset, acc_state} ->
       update_id = update["update_id"]
       new_state = handle_update(update, acc_state)
-      {max(max_offset, update_id + 1), new_state}
+      offset = max(max_offset, update_id + 1)
+      :ok = GenServer.call(workspace_store(state), {:offset, offset})
+      {offset, new_state}
     end)
   end
 
@@ -403,8 +462,12 @@ defmodule ClaudeNotify.TelegramPoller do
           handle_job_show_output(job_id, state)
 
         {:job_create_pr, job_id} ->
-          Telegram.answer_callback_query(callback_id, "Creating PR...")
-          handle_job_create_pr(job_id, state)
+          Telegram.answer_callback_query(callback_id, "Checking destination...")
+          background(state, fn -> handle_job_create_pr(job_id, state) end)
+
+        {:publish, token} ->
+          Telegram.answer_callback_query(callback_id, "Checking revision...")
+          background(state, fn -> publish_pr(state, token) end)
 
         {:job_discard, job_id} ->
           Telegram.answer_callback_query(callback_id, "Discarding...")
@@ -418,9 +481,22 @@ defmodule ClaudeNotify.TelegramPoller do
           Telegram.answer_callback_query(callback_id, "Unwatched")
           handle_job_unwatch(job_id, state)
 
+        {:public_preview, token} ->
+          Telegram.answer_callback_query(callback_id, "Checking public preview...")
+
+          with {:ok, %{last_job_id: id, expires_at: expires}} <-
+                 WorkspaceStore.take(workspace_store(state), {:funnel, token}),
+               true <- expires > System.system_time(:second) do
+            background(state, fn -> handle_preview_job(id, state, :confirmed_funnel) end)
+          else
+            _ ->
+              workspace_say(state, "Confirmation expired. Request the preview again.")
+              state
+          end
+
         {:job_preview, job_id} ->
           Telegram.answer_callback_query(callback_id, "Creating preview...")
-          handle_preview_job(job_id, state)
+          background(state, fn -> handle_preview_job(job_id, state) end)
 
         :error ->
           Telegram.answer_callback_query(callback_id, "Invalid action")
@@ -481,6 +557,17 @@ defmodule ClaudeNotify.TelegramPoller do
       acknowledge_inbound(chat_id, message, state.telegram)
 
       case message do
+        %{
+          "text" => text,
+          "reply_to_message" => %{
+            "reply_markup" => %{
+              "inline_keyboard" => [[%{"callback_data" => "publish:" <> token}]]
+            }
+          }
+        }
+        when is_binary(text) ->
+          background(state, fn -> edit_pr(state, token, text) end)
+
         %{"text" => text, "reply_to_message" => %{"message_id" => reply_mid}}
         when is_binary(text) and text != "" ->
           handle_reply_to(
@@ -650,16 +737,24 @@ defmodule ClaudeNotify.TelegramPoller do
         project: original_job.project,
         project_id: original_job.project_id,
         parent_job_id: original_job.id,
+        turn_key: opts[:turn_key],
+        model:
+          get_in(workspace_engine_options([], state, chat_id, engine), [:engine_opts, :model]),
         worktree_path: original_job.worktree_path,
         branch: original_job.branch,
         prompt: prompt
       })
 
-    send_and_track_activity_message(
-      state,
-      new_job.id,
-      continuation_starting_text(new_job, original_job, prompt)
-    )
+    # Binding and consuming the reserved conversation turn share one snapshot.
+    state = activate_conversation(state, chat_id, new_job)
+
+    if new_job.telegram_message_ids == [] do
+      send_and_track_activity_message(
+        state,
+        new_job.id,
+        continuation_starting_text(new_job, original_job, prompt)
+      )
+    end
 
     launch_opts =
       state.job_launch_opts
@@ -672,10 +767,9 @@ defmodule ClaudeNotify.TelegramPoller do
       |> workspace_engine_options(state, chat_id, engine)
 
     clear_previous_job_actions(state, original_job)
-    JobSupervisor.start_job(new_job, launch_opts)
+    if new_job.status == :queued, do: JobSupervisor.start_job(new_job, launch_opts)
 
     state
-    |> activate_conversation(chat_id, new_job)
     |> put_selected_project(chat_id, new_job.project, engine)
   end
 
@@ -981,7 +1075,7 @@ defmodule ClaudeNotify.TelegramPoller do
         handle_previews_command(state)
 
       String.starts_with?(trimmed, "/unpreview") ->
-        handle_unpreview_command(trimmed, state)
+        background(state, fn -> handle_unpreview_command(trimmed, state) end)
 
       String.starts_with?(trimmed, "/preview") ->
         handle_preview_command(trimmed, state)
@@ -1294,8 +1388,8 @@ defmodule ClaudeNotify.TelegramPoller do
               original = active_conversation(acc, conversation.chat_id)
               {:ok, _} = ConversationStore.select(store, conversation.chat_id, conversation.id)
 
-              case ConversationStore.pop_pending(store, conversation.chat_id) do
-                {:ok, turn} ->
+              case conversation.pending do
+                [turn | _] ->
                   # A failed build must not silently run its queued review.
                   if status != :completed and String.starts_with?(turn.prompt, "[Reviewer]") do
                     workspace_say(
@@ -1303,6 +1397,7 @@ defmodule ClaudeNotify.TelegramPoller do
                       "Review skipped because the previous step did not complete. Open /queue to continue."
                     )
 
+                    ConversationStore.pop_pending(store, conversation.chat_id)
                     ConversationStore.queue_action(store, conversation.chat_id, :pause)
                     restore_workspace(acc, original, conversation)
                   else
@@ -1315,12 +1410,15 @@ defmodule ClaudeNotify.TelegramPoller do
                       )
 
                     selected =
-                      launch_continuation_for_engine(
+                      launch_continuation_job(
                         conversation.chat_id,
                         job,
                         turn.engine,
                         turn.prompt,
-                        selected
+                        selected,
+                        turn_key: turn.id,
+                        resume_session_id:
+                          if(job.engine == turn.engine, do: job.engine_session_id)
                       )
 
                     restore_workspace(selected, original, conversation)
@@ -1995,6 +2093,14 @@ defmodule ClaudeNotify.TelegramPoller do
         send_unknown_project(state, known)
         state
 
+      {:error, _} ->
+        workspace_say(
+          state,
+          "Could not verify the project checkout. Check /projects and try again."
+        )
+
+        state
+
       {:ok, scope} ->
         job_store = state.job_store
 
@@ -2006,6 +2112,11 @@ defmodule ClaudeNotify.TelegramPoller do
               engine: engine,
               project: scope.name,
               project_id: scope.id,
+              model:
+                get_in(workspace_engine_options([], state, chat_id, engine), [
+                  :engine_opts,
+                  :model
+                ]),
               prompt: prompt
             })
           end
@@ -2042,7 +2153,7 @@ defmodule ClaudeNotify.TelegramPoller do
   defp handle_preview_command(trimmed, state) do
     case parse_preview_command(trimmed) do
       {:ok, job_id, provider} ->
-        handle_preview_job(job_id, state, provider)
+        background(state, fn -> handle_preview_job(job_id, state, provider) end)
 
       :error ->
         state.telegram.send_message_with_retry(
@@ -2088,6 +2199,22 @@ defmodule ClaudeNotify.TelegramPoller do
               """)
             )
 
+          {:error, :confirm_public} ->
+            token = Base.url_encode64(:crypto.strong_rand_bytes(15), padding: false)
+
+            with :ok <-
+                   WorkspaceStore.put(workspace_store(state), {:funnel, token}, %{
+                     last_job_id: job.id,
+                     expires_at: System.system_time(:second) + 300
+                   }) do
+              state.telegram.send_with_buttons_retry(
+                MessageFormatter.escape_full(
+                  "Anyone with the link can access job ##{job.id} through Tailscale Funnel. Publish this preview to the internet?"
+                ),
+                [["Publish public preview", "funnel:#{token}"]]
+              )
+            end
+
           {:error, reason} ->
             audit_action(state, "preview", job.id, "failed")
 
@@ -2118,11 +2245,17 @@ defmodule ClaudeNotify.TelegramPoller do
         previews ->
           lines =
             Enum.map(previews, fn preview ->
-              minutes = max(div(preview.expires_at - System.system_time(:second), 60), 0)
+              minutes = max(div((preview.expires_at || 0) - System.system_time(:second), 60), 0)
 
               provider = Map.get(preview, :provider, :cloudflare)
 
-              "- [Preview ##{preview.id} · job ##{preview.job_id}](#{preview.url}) · #{provider} · #{minutes}m left"
+              case Map.get(preview, :status, :active) do
+                :active ->
+                  "- [Preview ##{preview.id} · job ##{preview.job_id}](#{preview.url}) · #{provider} · #{minutes}m left"
+
+                status ->
+                  "- Preview ##{preview.id} · job ##{preview.job_id} · #{status}"
+              end
             end)
 
           Enum.join(["**Active previews**", "" | lines], "\n")
@@ -2148,6 +2281,12 @@ defmodule ClaudeNotify.TelegramPoller do
               MessageFormatter.escape_full(
                 "Preview ##{preview.id} stopped. Its local server and remote access route were removed."
               )
+            )
+
+          {:error, :cleanup_pending} ->
+            workspace_say(
+              state,
+              "Removal pending. The provider has not confirmed it yet. Check /previews."
             )
 
           {:error, :not_found} ->
@@ -2204,6 +2343,13 @@ defmodule ClaudeNotify.TelegramPoller do
       _ -> :error
     end
   end
+
+  defp preview_error(_job_id, :preview_conflict),
+    do:
+      "This job has a preview with a different revision or access policy. Stop it first with /unpreview."
+
+  defp preview_error(_job_id, reason) when reason in [:preview_busy, :provisioning_busy],
+    do: "Preview operation in progress. Check /previews and retry."
 
   defp preview_error(_job_id, :not_configured) do
     "No preview provider is configured. Configure Cloudflare Access or install and connect Tailscale, then restart."
@@ -2309,7 +2455,12 @@ defmodule ClaudeNotify.TelegramPoller do
   defp send_project_picker(_chat_id, state, requested_page) do
     entries = state |> registry() |> ProjectRegistry.entries()
 
+    warming = is_nil(state.project_registry) and ProjectScope.status() == :warming
+
     case entries do
+      [] when warming ->
+        workspace_say(state, "Scanning projects. Use /projects again shortly.")
+
       [] ->
         roots =
           Application.get_env(:claude_notify, :workspace_roots, [])
@@ -2625,7 +2776,7 @@ defmodule ClaudeNotify.TelegramPoller do
     end
   end
 
-  defp registry(state), do: state.project_registry || ProjectRegistry.load()
+  defp registry(state), do: state.project_registry || ProjectScope.registry()
 
   # --- Job progress/completion reporting (ClaudeNotify.JobRunner's notifier) ---
 
@@ -2854,62 +3005,77 @@ defmodule ClaudeNotify.TelegramPoller do
     state
   end
 
-  # The ONLY place that ever pushes or opens a PR - see the module doc's
-  # "Job commands" section. Both the push and `gh pr create` go through
-  # `state.cmd_runner`, an injectable `(cmd, args, opts) -> {output, exit_code}`
-  # function defaulting to `default_cmd_runner/3` (a thin `System.cmd/3`
-  # wrapper), so tests can prove this path is never reached before the
-  # callback fires without ever shelling out to a real `git push`/`gh`.
-  defp create_pr(state, job) do
-    case state.cmd_runner.("git", ["push", "-u", "origin", job.branch], cwd: job.worktree_path) do
-      {_output, 0} ->
-        audit_action(state, "git push", job.id, "succeeded")
-        run_gh_pr_create(state, job)
+  defp background(%{background: true} = state, fun) do
+    case Task.Supervisor.start_child(ClaudeNotify.Background, fun) do
+      {:ok, _} -> :ok
+      _ -> workspace_say(state, "Could not schedule this operation. Try again.")
+    end
 
-      {output, code} ->
-        audit_action(state, "create PR", job.id, "failed: push")
+    state
+  end
 
-        Logger.error(
-          "TelegramPoller: git push failed for job #{job.id} (exit #{code}): #{output}"
+  defp background(_state, fun), do: fun.()
+
+  defp edit_pr(state, token, text) do
+    with [title, body] <- String.split(String.trim(text), "\n", parts: 2),
+         true <- byte_size(title) in 1..120 and byte_size(body) in 1..1400,
+         {:ok, intent} <- ClaudeNotify.Publication.consume(workspace_store(state), token),
+         %{status: :completed} = job <- JobStore.get(state.job_store, intent.last_job_id),
+         false <- workspace_busy?(state, job.id) do
+      create_pr(state, job, %{title: String.trim(title), body: String.trim(body)})
+    else
+      _ ->
+        workspace_say(
+          state,
+          "Review the PR again and reply with a short title, then a description on the next line."
         )
+    end
 
-        state.telegram.send_message_with_retry(
-          MessageFormatter.escape_full("Job ##{job.id}: git push failed.")
+    state
+  end
+
+  defp create_pr(state, job, fields \\ %{}) do
+    case ClaudeNotify.Publication.prepare(job, state.cmd_runner, workspace_store(state), fields) do
+      {:ok, token, text} ->
+        state.telegram.send_with_buttons_retry(MessageFormatter.escape_full(text), [
+          ["Publish PR", "publish:#{token}"]
+        ])
+
+      _ ->
+        workspace_say(
+          state,
+          "Could not verify the GitHub destination, branch and commit. Check the remote and GitHub CLI."
         )
     end
   end
 
-  defp run_gh_pr_create(state, job) do
-    args = ["pr", "create", "--title", pr_title(job), "--body", pr_body(job)]
+  defp publish_pr(state, token) do
+    with {:ok, intent} <- ClaudeNotify.Publication.consume(workspace_store(state), token),
+         %{status: :completed} = job <- JobStore.get(state.job_store, intent.last_job_id),
+         false <- workspace_busy?(state, job.id),
+         :ok <- audit_action(state, "publish PR", job.id, "confirmed") do
+      case ClaudeNotify.Publication.publish(job, state.cmd_runner, intent) do
+        {:ok, url} ->
+          audit_action(state, "publish PR", job.id, "succeeded")
+          workspace_say(state, "Job ##{job.id}: PR - #{url}")
 
-    case state.cmd_runner.("gh", args, cwd: job.worktree_path) do
-      {output, 0} ->
-        url = output |> String.trim() |> String.split("\n") |> List.last()
-        audit_action(state, "create PR", job.id, "succeeded")
+        {:error, reason} ->
+          audit_action(state, "publish PR", job.id, "failed: #{reason}")
 
-        state.telegram.send_message_with_retry(
-          MessageFormatter.escape_full("Job ##{job.id}: PR - #{url}")
-        )
-
-      {output, code} ->
-        audit_action(state, "create PR", job.id, "failed after push")
-
-        Logger.error(
-          "TelegramPoller: gh pr create failed for job #{job.id} (exit #{code}): #{output}"
-        )
-
-        state.telegram.send_message_with_retry(
-          MessageFormatter.escape_full(
-            "Job ##{job.id}: git push succeeded but gh pr create failed."
+          workspace_say(
+            state,
+            if(reason == :after_push,
+              do: "Pushed the branch. Check GitHub before retrying the PR.",
+              else: "Could not publish. Verify the branch and review the PR again."
+            )
           )
-        )
+      end
+    else
+      _ ->
+        workspace_say(state, "Confirmation unavailable or workspace busy. Review the PR again.")
     end
-  end
 
-  defp pr_title(job), do: "Job ##{job.id}: #{String.slice(job.prompt, 0, 72)}"
-
-  defp pr_body(job) do
-    "Automated PR for dispatcher job ##{job.id} (#{job.project}, #{job.engine}).\n\nPrompt:\n#{job.prompt}"
+    state
   end
 
   defp handle_job_discard(job_id, state) do
@@ -3408,10 +3574,12 @@ defmodule ClaudeNotify.TelegramPoller do
 
   defp parse_callback_data("jobdiff:" <> id), do: parse_job_callback(:job_diff, id)
   defp parse_callback_data("jobshowoutput:" <> id), do: parse_job_callback(:job_show_output, id)
+  defp parse_callback_data("publish:" <> token), do: {:publish, token}
   defp parse_callback_data("jobpr:" <> id), do: parse_job_callback(:job_create_pr, id)
   defp parse_callback_data("jobdiscard:" <> id), do: parse_job_callback(:job_discard, id)
   defp parse_callback_data("jobwatch:" <> id), do: parse_job_callback(:job_watch, id)
   defp parse_callback_data("jobunwatch:" <> id), do: parse_job_callback(:job_unwatch, id)
+  defp parse_callback_data("funnel:" <> token), do: {:public_preview, token}
   defp parse_callback_data("jobpreview:" <> id), do: parse_job_callback(:job_preview, id)
 
   defp parse_callback_data(data) when is_binary(data) do

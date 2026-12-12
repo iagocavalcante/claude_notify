@@ -44,11 +44,14 @@ defmodule ClaudeNotify.PreviewCommandTest do
   end
 
   test "falls back to a static file server", %{tmp_dir: dir} do
-    File.write!(Path.join(dir, "index.html"), "hello")
+    File.mkdir_p!(Path.join(dir, "public"))
+    File.write!(Path.join(dir, "public/index.html"), "hello")
 
     assert {:ok, command} = PreviewCommand.resolve(dir, 41_236)
     assert command.source == :static_html
-    assert command.args == ["-m", "http.server", "41236", "--bind", "127.0.0.1"]
+    assert command.cwd == Path.join(dir, "public")
+    assert ["-I", handler, "41236"] = command.args
+    assert File.regular?(handler)
   end
 
   test "returns a useful error for an unknown project type", %{tmp_dir: dir} do

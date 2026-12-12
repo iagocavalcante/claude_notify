@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Claude Notify · Acompanhamento</title>
+    <link rel="stylesheet" href="/app.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="shell">
+        <div class="brand">
+          <svg width="32" height="32" viewBox="0 0 32 32" aria-hidden="true">
+            <path
+              d="M2 16h6l4-11 7 22 5-14 2 3h5"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="3"
+              stroke-linejoin="round"
+            /></svg
+          >Claude Notify
+        </div>
+        <div class="tools">
+          <span class="mode">Local · Leitura</span
+          ><button id="exit" hidden>Sair</button>
+        </div>
+      </div>
+    </header>
+    <main class="shell">
+      <section id="gate">
+        <div class="eyebrow">Acesso privado</div>
+        <h1>Acompanhe seus agentes.</h1>
+        <p>
+          Consulte sessões, tarefas e previews deste computador. Para enviar
+          comandos, use o Telegram.
+        </p>
+        <form id="login">
+          <label for="key">Chave de acesso local</label>
+          <div class="entry">
+            <input
+              id="key"
+              type="password"
+              required
+              autocomplete="off"
+              spellcheck="false"
+            /><button class="primary">
+              Entrar <span aria-hidden="true">→</span>
+            </button>
+          </div>
+          <p class="hint">
+            A chave está em <code>~/.claude_notify/dashboard.token</code>. Ela
+            fica nesta aba até você sair ou recarregar.
+          </p>
+        </form>
+      </section>
+      <section id="desk" hidden>
+        <div class="title">
+          <h1>Atividade</h1>
+          <div class="tools">
+            <span id="fresh"></span><button id="refresh">Atualizar</button>
+          </div>
+        </div>
+        <nav aria-label="Área de trabalho">
+          <button data-kind="sessions" aria-pressed="true">Sessões</button
+          ><button data-kind="jobs" aria-pressed="false">Tarefas</button
+          ><button data-kind="previews" aria-pressed="false">Previews</button>
+        </nav>
+        <p id="catalog" hidden></p>
+        <div id="rows"></div>
+        <div id="pager" hidden>
+          <button id="previous">Anterior</button><span id="pages"></span
+          ><button id="next">Próxima</button>
+        </div>
+      </section>
+      <p id="notice" role="status" aria-live="polite"></p>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,21 @@
+name: Test
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  suite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: "28"
+          elixir-version: "1.19.2"
+      - run: mix local.hex --force && mix local.rebar --force
+      - run: mix deps.get --only test
+      - run: node --check priv/dashboard/app.js
+      - run: for hook in hooks/*.sh; do bash -n "$hook" || exit 1; done
+      - run: mix test
+        env:
+          MIX_ENV: test

@@ -40,6 +40,8 @@ defmodule ClaudeNotify.JobStore do
       :error_tail,
       :summary,
       :schedule_key,
+      :turn_key,
+      :model,
       status: :queued,
       telegram_message_ids: [],
       inserted_at: nil,
@@ -79,6 +81,8 @@ defmodule ClaudeNotify.JobStore do
     GenServer.call(pid, :clear)
   end
 
+  def interrupt_if_unchanged(server, job), do: GenServer.call(server, {:interrupt, job})
+
   # Server callbacks
 
   @impl true
@@ -90,8 +94,16 @@ defmodule ClaudeNotify.JobStore do
   @impl true
   def handle_call({:create, attrs}, _from, state) do
     existing =
-      if attrs[:schedule_key],
-        do: Enum.find(Map.values(state.jobs), &(&1.schedule_key == attrs[:schedule_key]))
+      cond do
+        attrs[:schedule_key] ->
+          Enum.find(Map.values(state.jobs), &(&1.schedule_key == attrs[:schedule_key]))
+
+        attrs[:turn_key] ->
+          Enum.find(Map.values(state.jobs), &(&1.turn_key == attrs[:turn_key]))
+
+        true ->
+          nil
+      end
 
     if existing do
       {:reply, {:ok, existing}, state}
@@ -107,6 +119,8 @@ defmodule ClaudeNotify.JobStore do
         prompt: attrs[:prompt],
         summary: attrs[:summary],
         schedule_key: attrs[:schedule_key],
+        turn_key: attrs[:turn_key],
+        model: attrs[:model],
         worktree_path: attrs[:worktree_path],
         branch: attrs[:branch],
         engine_session_id: attrs[:engine_session_id],
@@ -143,6 +157,14 @@ defmodule ClaudeNotify.JobStore do
         new_state = %{state | jobs: Map.put(state.jobs, id, updated)}
         persist(new_state)
         {:reply, {:ok, updated}, new_state}
+    end
+  end
+
+  def handle_call({:interrupt, job}, from, state) do
+    if state.jobs[job.id] == job and job.status in [:running, :awaiting_input] do
+      handle_call({:update_status, job.id, :failed, %{}}, from, state)
+    else
+      {:reply, {:error, :changed}, state}
     end
   end
 
@@ -213,12 +235,12 @@ defmodule ClaudeNotify.JobStore do
   end
 
   defp load(path) do
-    with true <- File.exists?(path),
-         {:ok, binary} <- File.read(path),
+    with {:ok, binary} <- File.read(path),
          {:ok, %{jobs: jobs, next_id: next_id}} <- safe_decode(binary) do
       %__MODULE__{jobs: normalize_jobs(jobs), next_id: next_id}
     else
-      _ -> %__MODULE__{}
+      {:error, :enoent} -> %__MODULE__{}
+      _ -> raise "Job snapshot unreadable. Restore the last valid snapshot before restarting."
     end
   end
 

@@ -111,10 +111,10 @@ defmodule ClaudeNotify.CloudflareClientTest do
     cleanup_requests = collect_requests(4)
 
     assert Enum.map(cleanup_requests, fn {_, method, path, _} -> {method, path} end) == [
-             {"DELETE", "/accounts/account/access/apps/app-id"},
              {"DELETE", "/zones/zone/dns_records/dns-id"},
              {"DELETE", "/accounts/account/cfd_tunnel/tunnel-id/connections"},
-             {"DELETE", "/accounts/account/cfd_tunnel/tunnel-id"}
+             {"DELETE", "/accounts/account/cfd_tunnel/tunnel-id"},
+             {"DELETE", "/accounts/account/access/apps/app-id"}
            ]
   end
 

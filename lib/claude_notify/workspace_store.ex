@@ -6,6 +6,8 @@ defmodule ClaudeNotify.WorkspaceStore do
     :chat_id,
     :conversation_id,
     :text,
+    :title,
+    :body,
     :expires_at,
     :project,
     :engine,
@@ -48,6 +50,9 @@ defmodule ClaudeNotify.WorkspaceStore do
   end
 
   @impl true
+  def handle_call({:offset, offset}, _, state),
+    do: save_reply(state, Map.put(state.entries, :offset, offset), :ok)
+
   def handle_call({:get, key}, _, state), do: {:reply, state.entries[key], state}
 
   def handle_call({:list, kind}, _, state) do
@@ -56,9 +61,20 @@ defmodule ClaudeNotify.WorkspaceStore do
   end
 
   def handle_call({:put, key, value}, _, state) do
-    if match?({kind, id} when kind in [:voice, :schedule] and is_binary(id), key) and
+    if match?(
+         {kind, id} when kind in [:voice, :schedule, :publication, :funnel] and is_binary(id),
+         key
+       ) and
          is_map(value) and Enum.all?(Map.keys(value), &(&1 in @entry_fields)) do
-      save_reply(state, Map.put(state.entries, key, value), :ok)
+      now = System.system_time(:second)
+
+      entries =
+        Map.reject(state.entries, fn
+          {{kind, _}, %{expires_at: time}} when kind in [:publication, :funnel] -> time <= now
+          _ -> false
+        end)
+
+      save_reply(state, Map.put(entries, key, value), :ok)
     else
       {:reply, {:error, :invalid_entry}, state}
     end

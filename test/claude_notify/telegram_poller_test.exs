@@ -67,6 +67,11 @@ defmodule ClaudeNotify.TelegramPollerTest do
     # "jobwatch:<id>" starts a watch), the same way every other job button
     # (Show diff/Create PR/...) is already proven here - not by inspecting
     # this call's button list.
+    def send_with_buttons(text, [["Publish PR", action]]) do
+      forward({:publication_review, action, text})
+      send_message(text)
+    end
+
     def send_with_buttons(text, _buttons) do
       forward({:telegram_send, text})
       {:ok, %{"result" => %{"message_id" => System.unique_integer([:positive, :monotonic])}}}
@@ -798,6 +803,10 @@ defmodule ClaudeNotify.TelegramPollerTest do
       echo "$prompt" > .received-prompt
       pwd > .engine-cwd
 
+      if [[ "$prompt" == *"FIXTURE_HOLD"* ]]; then
+        while read -r line; do :; done
+      fi
+
       if [[ "$prompt" == *"FIXTURE_SLOW"* ]]; then
         sleep 0.5
       fi
@@ -882,6 +891,18 @@ defmodule ClaudeNotify.TelegramPollerTest do
     # FakeTelegram above).
     defp fake_cmd_runner do
       fn
+        "git", ["branch", "--show-current"], opts ->
+          System.cmd("git", ["branch", "--show-current"], cd: opts[:cwd])
+
+        "git", ["rev-parse" | _], _ ->
+          {String.duplicate("a", 40), 0}
+
+        "git", ["remote" | _], _ ->
+          {"git@github.com:example/repo.git", 0}
+
+        "gh", ["repo" | _], _ ->
+          {"main", 0}
+
         "git", args, opts ->
           send(self(), {:cmd, "git", args, opts})
           {"", 0}
@@ -1652,7 +1673,7 @@ defmodule ClaudeNotify.TelegramPollerTest do
           JobStore.create(store, %{
             engine: "claude",
             project: "trainer",
-            prompt: "FIXTURE_SLOW do the thing"
+            prompt: "FIXTURE_HOLD do the thing"
           })
 
         assert :started = JobSupervisor.start_job(slow_job, opts)
@@ -1933,14 +1954,51 @@ defmodule ClaudeNotify.TelegramPollerTest do
 
       TelegramPoller.handle_update(callback_update("jobpr:#{job.id}"), state)
 
-      assert_receive {:cmd, "git", ["push", "-u", "origin", branch], cwd: worktree_path}
-      assert branch == completed.branch
+      assert_receive {:publication_review, action, text}
+      refute text =~ "fix the widget"
+      assert_receive {:telegram_send, ^text}
+      refute_received {:cmd, _, _, _}
+      TelegramPoller.handle_update(callback_update(action), state)
+
+      assert_receive {:cmd, "git", ["push", "git@github.com:example/repo.git", refspec],
+                      cwd: worktree_path}
+
+      assert String.ends_with?(refspec, ":refs/heads/" <> completed.branch)
       assert worktree_path == completed.worktree_path
-
-      assert_receive {:cmd, "gh", ["pr", "create", "--title", _title, "--body", _body], _}
-
+      assert_receive {:cmd, "gh", ["pr", "create" | args], _}
+      refute Enum.join(args, " ") =~ "fix the widget"
       assert_receive {:telegram_send, pr_text}
       assert pr_text =~ "pull/42"
+      TelegramPoller.handle_update(callback_update(action), state)
+      refute_received {:cmd, _, _, _}
+    end
+
+    test "editing a PR draft revokes the original confirmation and shows the public fields", %{
+      state: state,
+      store: store
+    } do
+      TelegramPoller.handle_update(text_message("/run trainer hidden request"), state)
+      [job] = JobStore.list(store)
+      wait_for_status(store, job.id, :completed)
+      TelegramPoller.handle_update(callback_update("jobpr:#{job.id}"), state)
+      assert_receive {:publication_review, original, _}
+
+      reply =
+        put_in(
+          text_message("New public title\nExplicit description"),
+          ["message", "reply_to_message"],
+          %{"reply_markup" => %{"inline_keyboard" => [[%{"callback_data" => original}]]}}
+        )
+
+      TelegramPoller.handle_update(reply, state)
+      assert_receive {:publication_review, edited, review}
+      assert review =~ "New public title"
+      refute review =~ "hidden request"
+      TelegramPoller.handle_update(callback_update(original), state)
+      refute_received {:cmd, _, _, _}
+      TelegramPoller.handle_update(callback_update(edited), state)
+      assert_receive {:cmd, "gh", args, _}
+      assert "Explicit description" in args
     end
 
     test "Create PR refuses a job that hasn't completed", %{state: state, store: store} do

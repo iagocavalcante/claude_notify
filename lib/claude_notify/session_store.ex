@@ -1,7 +1,7 @@
 defmodule ClaudeNotify.SessionStore do
   use GenServer
 
-  alias ClaudeNotify.{TerminalInjector, TerminalOutput}
+  alias ClaudeNotify.{TerminalInjector, TerminalOutput, Delivery}
 
   @stale_interval :timer.minutes(30)
   @stale_threshold :timer.hours(24)
@@ -10,6 +10,9 @@ defmodule ClaudeNotify.SessionStore do
             message_map: %{},
             notification_text: %{},
             bindings: %{},
+            outbox: [],
+            workers: %{},
+            load_error: nil,
             path: nil
 
   # Client API
@@ -24,6 +27,13 @@ defmodule ClaudeNotify.SessionStore do
   def register_prompt(session_id, prompt, working_dir, opts \\ %{}) do
     GenServer.call(__MODULE__, {:register_prompt, session_id, prompt, working_dir, opts})
   end
+
+  def stage(session_id, turn, checkpoint, entries, phase) do
+    GenServer.call(__MODULE__, {:stage, session_id, turn, checkpoint, entries, phase})
+  end
+
+  def stop_turn(session_id, count, reason),
+    do: GenServer.call(__MODULE__, {:stop_turn, session_id, count, reason})
 
   def register_stop(session_id, stop_reason) do
     GenServer.call(__MODULE__, {:register_stop, session_id, stop_reason})
@@ -148,11 +158,16 @@ defmodule ClaudeNotify.SessionStore do
   @impl true
   def init(opts) do
     schedule_cleanup()
+    Process.send_after(self(), :retry_deliveries, 1_000)
     path = opts[:path] || default_path()
     state = %{load(path) | path: path}
-    persist(state)
     {:ok, state}
   end
+
+  def ready?(server \\ __MODULE__), do: GenServer.call(server, :ready?)
+
+  @impl true
+  def handle_call(:ready?, _, state), do: {:reply, is_nil(state.load_error), state}
 
   @impl true
   def handle_call({:register_prompt, session_id, prompt, working_dir, opts}, _from, state) do
@@ -181,6 +196,10 @@ defmodule ClaudeNotify.SessionStore do
             session
             |> maybe_update_tty(opts)
             |> Map.put(:last_assistant_fingerprint, nil)
+            |> Map.put(:candidate, nil)
+            |> Map.put(:turn_id, opts["turn_id"])
+            |> Map.put(:delivery, nil)
+            |> Map.put(:prompt_message_id, nil)
             |> append_history_entry(:user, prompt)
 
           {:new_session, session}
@@ -196,6 +215,10 @@ defmodule ClaudeNotify.SessionStore do
             |> maybe_put(:working_dir, working_dir)
             |> maybe_update_tty(opts)
             |> Map.put(:last_assistant_fingerprint, nil)
+            |> Map.put(:candidate, nil)
+            |> Map.put(:turn_id, opts["turn_id"])
+            |> Map.put(:delivery, nil)
+            |> Map.put(:prompt_message_id, nil)
             |> append_history_entry(:user, prompt)
 
           {:prompt_update, session}
@@ -267,6 +290,13 @@ defmodule ClaudeNotify.SessionStore do
   end
 
   @impl true
+  def handle_call({:stop_turn, id, count, reason}, from, state) do
+    case state.sessions[id] do
+      %{prompt_count: ^count} -> handle_call({:register_stop, id, reason}, from, state)
+      _ -> {:reply, :stale, state}
+    end
+  end
+
   def handle_call({:register_stop, session_id, stop_reason}, _from, state) do
     now = System.system_time(:second)
 
@@ -452,7 +482,10 @@ defmodule ClaudeNotify.SessionStore do
           case pending do
             %{text: text, message_id: message_id, at: at}
             when text == normalized_prompt and now - at <= 120 ->
-              {{:ok, message_id}, Map.delete(session, :pending_telegram_prompt)}
+              {{:ok, message_id},
+               session
+               |> Map.delete(:pending_telegram_prompt)
+               |> Map.put(:prompt_message_id, message_id)}
 
             %{at: at} when now - at > 120 ->
               {:none, Map.delete(session, :pending_telegram_prompt)}
@@ -511,6 +544,74 @@ defmodule ClaudeNotify.SessionStore do
   end
 
   @impl true
+  def handle_call({:stage, id, turn, checkpoint, entries, phase}, _, state) do
+    case state.sessions[id] do
+      %{prompt_count: ^turn} = session ->
+        {session, texts, accepted} = select_messages(session, entries, phase)
+
+        session =
+          case checkpoint do
+            {path, cursor} -> put_transcript_cursor(session, path, cursor)
+            nil -> session
+          end
+
+        items = Enum.map(accepted, &Delivery.new(session, &1))
+        session = if items == [], do: session, else: Map.put(session, :delivery, :pending)
+
+        next = %{
+          state
+          | sessions: Map.put(state.sessions, id, session),
+            outbox: state.outbox ++ items
+        }
+
+        if next != state, do: persist(next)
+        {:reply, {List.last(texts), accepted}, next}
+
+      _ ->
+        {:reply, {nil, []}, state}
+    end
+  end
+
+  def handle_call({:claim_delivery, id}, {pid, _}, state) do
+    case Enum.find(
+           state.outbox,
+           &(&1.session_id == id and Delivery.status(&1) in [:pending, :sending, :retry])
+         ) do
+      %{status: :pending} = item ->
+        ref = Process.monitor(pid)
+        state = put_in(state.workers[item.id], ref)
+        next = replace_item(state, %{item | status: :sending})
+        persist(next)
+        {:reply, {:ok, item}, next}
+
+      _ ->
+        {:reply, :empty, state}
+    end
+  end
+
+  def handle_call({:finish_delivery, id, result}, _, state) do
+    case Enum.find(state.outbox, &(&1.id == id and &1.status == :sending)) do
+      nil ->
+        {:reply, :stale, state}
+
+      item ->
+        {ref, workers} = Map.pop!(state.workers, id)
+        Process.demonitor(ref, [:flush])
+        state = %{state | workers: workers}
+        updated = Delivery.finish(item, result)
+        next = replace_item(state, updated)
+
+        next =
+          case result do
+            {:sent, mid} -> %{next | message_map: Map.put(next.message_map, mid, item.session_id)}
+            _ -> next
+          end
+
+        persist(next)
+        {:reply, :ok, next}
+    end
+  end
+
   def handle_call({:history, session_id, limit}, _from, state) do
     history =
       case Map.get(state.sessions, session_id) do
@@ -537,7 +638,7 @@ defmodule ClaudeNotify.SessionStore do
 
   @impl true
   def handle_call(:clear, _from, state) do
-    new_state = %__MODULE__{path: state.path}
+    new_state = %__MODULE__{path: state.path, load_error: state.load_error}
     persist(new_state)
     {:reply, :ok, new_state}
   end
@@ -561,6 +662,51 @@ defmodule ClaudeNotify.SessionStore do
   end
 
   @impl true
+  def handle_info({:DOWN, ref, :process, _, _}, state) do
+    # The remote service may already have accepted a send when its worker died.
+    case Enum.find(state.outbox, &(state.workers[&1.id] == ref)) do
+      nil ->
+        {:noreply, state}
+
+      item ->
+        next =
+          replace_item(%{state | workers: Map.delete(state.workers, item.id)}, %{
+            item
+            | status: :uncertain
+          })
+
+        persist(next)
+        {:noreply, next}
+    end
+  end
+
+  def handle_info(:retry_deliveries, state) do
+    now = System.system_time(:second)
+
+    next =
+      Enum.reduce(state.outbox, state, fn
+        %{status: {:retry, time}} = item, acc when time <= now ->
+          replace_item(acc, %{item | status: :pending})
+
+        _, acc ->
+          acc
+      end)
+
+    if next != state, do: persist(next)
+
+    if self() == Process.whereis(__MODULE__) and
+         Application.get_env(:claude_notify, :async_delivery, true) do
+      next.outbox
+      |> Enum.filter(&(&1.status == :pending))
+      |> Enum.map(& &1.session_id)
+      |> Enum.uniq()
+      |> Enum.each(&Delivery.dispatch/1)
+    end
+
+    Process.send_after(self(), :retry_deliveries, 1_000)
+    {:noreply, next}
+  end
+
   def handle_info(:cleanup_stale, state) do
     now = System.system_time(:second)
     threshold = div(@stale_threshold, 1000)
@@ -633,10 +779,91 @@ defmodule ClaudeNotify.SessionStore do
     |> Map.put(:transcript_cursor_path, transcript_path)
   end
 
+  defp replace_item(state, item) do
+    items =
+      Enum.map(state.outbox, fn old -> if old.id == item.id, do: item, else: old end)
+      |> Enum.reject(&(&1.status in [:delivered, :failed, :uncertain]))
+
+    sessions =
+      case state.sessions[item.session_id] do
+        %{prompt_count: turn} = session when turn == item.turn ->
+          Map.put(
+            state.sessions,
+            item.session_id,
+            Map.put(session, :delivery, Delivery.status(item))
+          )
+
+        _ ->
+          state.sessions
+      end
+
+    sessions =
+      if session = sessions[item.session_id] do
+        turns =
+          Enum.map(Map.get(session, :turns, []), fn turn ->
+            if turn.number == item.turn,
+              do: Map.put(turn, :delivery, Delivery.status(item)),
+              else: turn
+          end)
+
+        Map.put(sessions, item.session_id, Map.put(session, :turns, turns))
+      else
+        sessions
+      end
+
+    %{state | sessions: sessions, outbox: items}
+  end
+
+  defp select_messages(session, entries, phase) do
+    texts = Enum.map(entries, & &1.text)
+    final = Enum.find(Enum.reverse(entries), &(&1.phase == "final_answer"))
+    candidate = if final, do: final.text, else: session[:candidate]
+    fallback = Enum.find(Enum.reverse(entries), &is_nil(&1.phase))
+
+    {response, delivery} =
+      case phase do
+        :progress -> {nil, :history}
+        {:stop, explicit} -> {explicit || candidate || (fallback && fallback.text), :final}
+      end
+
+    session = Map.put(session, :candidate, if(phase == :progress, do: candidate))
+    history = if response && response not in texts, do: texts ++ [response], else: texts
+    {session, _} = append_new_assistant_messages(session, history, :history)
+    send_texts = if TerminalOutput.verbose?(), do: history, else: List.wrap(response)
+
+    {session, accepted} =
+      select_delivery(
+        session,
+        send_texts,
+        if(TerminalOutput.verbose?(), do: :live, else: delivery)
+      )
+
+    session =
+      if response do
+        turn = %{
+          number: session.prompt_count,
+          answer: normalize_history_text(response),
+          at: System.system_time(:second),
+          delivery: if(accepted == [], do: session[:delivery], else: :pending)
+        }
+
+        turns = Enum.reject(Map.get(session, :turns, []), &(&1.number == turn.number))
+        Map.put(session, :turns, Enum.take([turn | turns], 20))
+      else
+        session
+      end
+
+    {session, List.wrap(response), accepted}
+  end
+
   defp append_new_assistant_messages(session, messages, delivery) do
     texts = messages |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
     updated = Enum.reduce(texts, session, &append_history_entry(&2, :assistant, &1))
 
+    select_delivery(updated, texts, delivery)
+  end
+
+  defp select_delivery(updated, texts, delivery) do
     candidates =
       case delivery do
         :history -> []
@@ -722,11 +949,15 @@ defmodule ClaudeNotify.SessionStore do
   defp maybe_put(map, _key, "unknown"), do: map
   defp maybe_put(map, key, value), do: Map.put(map, key, value)
 
+  # An unreadable existing snapshot must survive both startup and subsequent writes.
+  defp persist(%{load_error: reason}) when not is_nil(reason), do: :ok
   defp persist(%{path: nil}), do: :ok
 
   defp persist(state) do
     data =
       :erlang.term_to_binary(%{
+        version: 1,
+        outbox: state.outbox,
         sessions: state.sessions,
         message_map: state.message_map,
         notification_text: state.notification_text,
@@ -735,8 +966,16 @@ defmodule ClaudeNotify.SessionStore do
 
     tmp_path = state.path <> ".tmp"
     File.mkdir_p!(Path.dirname(state.path))
-    File.write!(tmp_path, data)
+    File.write!(tmp_path, "")
     File.chmod!(tmp_path, 0o600)
+    File.write!(tmp_path, data, [:sync])
+
+    if File.exists?(state.path) do
+      backup = state.path <> ".bak"
+      File.rm(backup)
+      File.ln!(state.path, backup)
+    end
+
     File.rename!(tmp_path, state.path)
     :ok
   end
@@ -744,9 +983,9 @@ defmodule ClaudeNotify.SessionStore do
   defp load(nil), do: %__MODULE__{}
 
   defp load(path) do
-    with true <- File.exists?(path),
-         {:ok, binary} <- File.read(path),
-         {:ok, data} <- safe_decode(binary) do
+    with {:ok, binary} <- File.read(path),
+         {:ok, %{sessions: sessions} = data} when is_map(sessions) <- safe_decode(binary),
+         1 <- Map.get(data, :version, 1) do
       sessions =
         data
         |> Map.get(:sessions, %{})
@@ -771,16 +1010,27 @@ defmodule ClaudeNotify.SessionStore do
         |> Enum.filter(fn {_chat_id, session_id} -> MapSet.member?(session_ids, session_id) end)
         |> Map.new()
 
-      %__MODULE__{
+      outbox = Map.get(data, :outbox, [])
+
+      state = %__MODULE__{
+        outbox: outbox,
         sessions: sessions,
         message_map: message_map,
         bindings: bindings,
         notification_text:
           data |> Map.get(:notification_text, %{}) |> Map.take(Map.keys(message_map))
       }
+
+      Enum.reduce(outbox, state, fn
+        %{status: :sending} = item, acc -> replace_item(acc, %{item | status: :uncertain})
+        _, acc -> acc
+      end)
     else
-      _ -> %__MODULE__{}
+      {:error, :enoent} -> %__MODULE__{}
+      _ -> %__MODULE__{load_error: :invalid_snapshot}
     end
+  rescue
+    _ -> %__MODULE__{load_error: :invalid_snapshot}
   end
 
   defp safe_decode(binary) do
@@ -788,6 +1038,7 @@ defmodule ClaudeNotify.SessionStore do
     # handlers (e.g. :session_source). Load their schemas before safe decoding
     # so valid sessions and Telegram reply routes survive a launchd restart.
     Code.ensure_loaded!(ClaudeNotify.ProjectScope.Scope)
+    Code.ensure_loaded!(ClaudeNotify.Delivery)
     Code.ensure_loaded!(ClaudeNotify.EventHandler)
     Code.ensure_loaded!(ClaudeNotify.TelegramPoller)
     {:ok, :erlang.binary_to_term(binary, [:safe])}

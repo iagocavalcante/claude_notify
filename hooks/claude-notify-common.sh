@@ -23,35 +23,34 @@ terminal_diff() {
 
 post_event_payload() {
   local payload="$1"
-  local secret="${CLAUDE_NOTIFY_WEBHOOK_SECRET:-}"
-  local timestamp signature
-
-  if [ -z "$payload" ] || [ -z "$secret" ]; then
-    return 0
-  fi
-
-  timestamp="$(date +%s)"
-  signature="$(python3 -c '
-import hashlib, hmac, sys
-secret = sys.argv[1].encode()
-timestamp = sys.argv[2]
-body = sys.argv[3]
-message = f"{timestamp}.{body}".encode()
-print(hmac.new(secret, message, hashlib.sha256).hexdigest())
-' "$secret" "$timestamp" "$payload")"
-
-  if [ -z "$signature" ]; then
-    return 0
-  fi
-
-  curl -s -X POST http://localhost:4040/api/events \
-    -H "Content-Type: application/json" \
-    -H "X-Claude-Notify-Timestamp: $timestamp" \
-    -H "X-Claude-Notify-Signature: sha256=$signature" \
-    -d "$payload" \
-    --connect-timeout 2 \
-    --max-time 3 \
-    > /dev/null 2>&1
+  [ -n "$payload" ] && [ -n "${CLAUDE_NOTIFY_WEBHOOK_SECRET:-}" ] || return 0
+  # Sign each attempt independently. Keep the original event_id across retries.
+  printf '%s' "$payload" | python3 -c '
+import hashlib, hmac, json, os, sys, time, http.client
+key = os.environ["CLAUDE_NOTIFY_WEBHOOK_SECRET"].encode()
+event = json.load(sys.stdin)
+deadline = time.monotonic() + 3
+for attempt in range(3):
+    remaining = deadline - time.monotonic()
+    if remaining < 0.1:
+        break
+    body = json.dumps(dict(event, attempt=attempt), separators=(",", ":")).encode()
+    now = str(int(time.time()))
+    signature = hmac.new(key, now.encode() + b"." + body, hashlib.sha256).hexdigest()
+    conn = http.client.HTTPConnection("127.0.0.1", 4040, timeout=min(remaining, 1.5))
+    try:
+        conn.request("POST", "/api/events", body, {
+            "Content-Type": "application/json",
+            "X-Claude-Notify-Timestamp": now,
+            "X-Claude-Notify-Signature": "sha256=" + signature})
+        if conn.getresponse().status not in (408, 429, 500, 502, 503, 504):
+            break
+    except (OSError, http.client.HTTPException):
+        pass
+    finally:
+        conn.close()
+    time.sleep(min(0.1 * 2 ** attempt, max(0, deadline - time.monotonic())))
+' >/dev/null 2>&1
 }
 
 # Fetches startup context on the one lifecycle path where stdout is consumed

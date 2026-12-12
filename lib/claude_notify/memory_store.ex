@@ -57,15 +57,9 @@ defmodule ClaudeNotify.MemoryStore do
   @moduledoc """
   Versioned, durable, idempotent storage for normalized lifecycle observations.
 
-  This is deliberately a narrow raw-observation store. It follows the same
-  atomic temp-file/rename pattern as the existing session and job stores and
-  introduces no database dependency before the derived Markdown/FTS layer in
-  the later memory-page issue.
-
-  Writes are acknowledged only after the new snapshot is on disk. Observation
-  retention and the longer-lived ingest-key window are bounded independently:
-  evicting old observation bodies does not immediately make a replay eligible
-  for insertion again.
+  An atomic snapshot plus a bounded SQLite journal preserves observations
+  without serializing every project for each new tool event. Replay keys
+  outlive evicted observations. The journal is independent of search indexes.
 
   Schema changes must increment `@schema_version` and add an explicit load
   migration. Unknown versions fail closed to an empty in-memory store and are
@@ -75,6 +69,7 @@ defmodule ClaudeNotify.MemoryStore do
   use GenServer
   require Logger
 
+  alias ClaudeNotify.MemoryJournal
   alias ClaudeNotify.MemoryStore.Observation
   alias ClaudeNotify.ProjectScope.Scope
 
@@ -102,10 +97,13 @@ defmodule ClaudeNotify.MemoryStore do
 
   defstruct schema_version: @schema_version,
             observations: %{},
-            order: [],
+            indexes: %{},
             ingest_keys: %{},
-            ingest_order: [],
+            ingest_order: :queue.new(),
             path: nil,
+            journal: nil,
+            sequence: 0,
+            dirty: 0,
             limits: %{},
             load_error: nil
 
@@ -142,10 +140,80 @@ defmodule ClaudeNotify.MemoryStore do
 
   @impl true
   def init(opts) do
+    Process.flag(:trap_exit, true)
+    Code.ensure_loaded!(Observation)
     path = Keyword.get(opts, :path, default_path())
     limits = limits(opts)
     loaded = load(path)
-    {:ok, %{loaded | path: path, limits: limits}}
+    {:ok, restore_journal(%{loaded | path: path, limits: limits})}
+  end
+
+  @impl true
+  def terminate(_, %{journal: db} = state) when not is_nil(db) do
+    if state.dirty > 0 and is_nil(state.load_error), do: checkpoint(state)
+    MemoryJournal.close(db)
+  end
+
+  def terminate(_, _), do: :ok
+
+  defp restore_journal(%{path: nil} = state), do: state
+  defp restore_journal(%{load_error: error} = state) when not is_nil(error), do: state
+
+  defp restore_journal(state) do
+    case MemoryJournal.open(state.path) do
+      {:ok, db} ->
+        state = %{state | journal: db}
+
+        try do
+          {:ok, entries} = MemoryJournal.since(db, state.sequence)
+
+          Enum.reduce(entries, state, fn [seq, data], current ->
+            true = seq == current.sequence + 1
+            {:ok, %Observation{} = obs} = safe_decode(data)
+            insert(current, obs)
+          end)
+        rescue
+          _ -> %{state | load_error: :journal_unreadable}
+        end
+
+      {:error, _} ->
+        if File.exists?(state.path <> ".sqlite3"),
+          do: %{state | load_error: :journal_unavailable},
+          else: state
+    end
+  end
+
+  defp insert(state, observation) do
+    state = %{state | sequence: state.sequence + 1, dirty: state.dirty + 1}
+
+    state
+    |> put_observation(observation)
+    |> enforce_retention(observation)
+    |> enforce_ingest_key_retention()
+  end
+
+  defp commit(%{path: nil} = state, _), do: {:ok, state}
+  defp commit(%{journal: nil}, _), do: {:error, :journal_unavailable}
+
+  defp commit(state, obs) do
+    with :ok <- MemoryJournal.append(state.journal, state.sequence, obs) do
+      if state.dirty >= 256 or not File.exists?(state.path) do
+        case checkpoint(state) do
+          :ok ->
+            {:ok, %{state | dirty: 0}}
+
+          _ ->
+            Logger.warning("Memory snapshot deferred; journal remains authoritative")
+            {:ok, state}
+        end
+      else
+        {:ok, state}
+      end
+    end
+  end
+
+  defp checkpoint(state) do
+    with :ok <- persist(state), do: MemoryJournal.checkpoint(state.journal)
   end
 
   @impl true
@@ -157,21 +225,15 @@ defmodule ClaudeNotify.MemoryStore do
   @impl true
   def handle_call({:ingest, attrs}, _from, state) do
     with {:ok, normalized} <- normalize(attrs, state.limits) do
-      case Map.fetch(state.ingest_keys, normalized.ingest_key) do
+      case existing_id(state, normalized) do
         {:ok, existing_id} ->
           {:reply, {:ok, :duplicate, Map.get(state.observations, existing_id)}, state}
 
         :error ->
           observation = struct!(Observation, normalized)
 
-          new_state =
-            state
-            |> put_observation(observation)
-            |> enforce_retention(observation)
-            |> enforce_ingest_key_retention()
-
-          case persist(new_state) do
-            :ok -> {:reply, {:ok, :inserted, observation}, new_state}
+          case commit(insert(state, observation), observation) do
+            {:ok, new_state} -> {:reply, {:ok, :inserted, observation}, new_state}
             {:error, reason} -> {:reply, {:error, {:persist_failed, reason}}, state}
           end
       end
@@ -182,11 +244,16 @@ defmodule ClaudeNotify.MemoryStore do
 
   @impl true
   def handle_call({:list, filters}, _from, state) do
+    scope =
+      case {filters[:project_id], filters[:session_id]} do
+        {nil, _} -> :all
+        {project, nil} -> {:project, project}
+        {project, session} -> {:session, project, session}
+      end
+
     observations =
-      state.order
-      |> Enum.map(&Map.get(state.observations, &1))
-      |> Enum.reject(&is_nil/1)
-      |> maybe_filter(:project_id, filters[:project_id])
+      ordered_ids(state, scope)
+      |> Enum.map(&Map.fetch!(state.observations, &1))
       |> maybe_filter(:session_id, filters[:session_id])
       |> maybe_filter(:job_id, filters[:job_id])
       |> maybe_filter(:kind, filters[:kind])
@@ -200,10 +267,15 @@ defmodule ClaudeNotify.MemoryStore do
 
   @impl true
   def handle_call(:clear, _from, state) do
-    cleared = %__MODULE__{path: state.path, limits: state.limits}
+    cleared = %__MODULE__{
+      path: state.path,
+      limits: state.limits,
+      journal: state.journal,
+      sequence: state.sequence
+    }
 
-    case persist(cleared) do
-      :ok -> {:reply, :ok, cleared}
+    case if(state.journal, do: checkpoint(cleared), else: persist(cleared)) do
+      :ok -> {:reply, :ok, if(state.journal, do: cleared, else: restore_journal(cleared))}
       {:error, reason} -> {:reply, {:error, {:persist_failed, reason}}, state}
     end
   end
@@ -335,60 +407,87 @@ defmodule ClaudeNotify.MemoryStore do
 
   # -- Retention --
 
+  # Replay keys can be evicted before their observations when a deployment
+  # uses a small key window. Never index the same live observation twice.
+  defp existing_id(state, observation) do
+    case Map.fetch(state.ingest_keys, observation.ingest_key) do
+      :error when is_map_key(state.observations, observation.id) -> {:ok, observation.id}
+      other -> other
+    end
+  end
+
+  # All three indexes share {position, id} entries. Keep the original, ordered
+  # list on disk so both previous releases and the journal can restore it.
+  defp scopes(obs),
+    do: [:all, {:project, obs.project_id}, {:session, obs.project_id, obs.session_id}]
+
+  defp ordered_ids(state, scope \\ :all) do
+    state.indexes
+    |> Map.get(scope, :gb_sets.empty())
+    |> :gb_sets.to_list()
+    |> Enum.map(&elem(&1, 1))
+  end
+
+  defp index(indexes, obs, position) do
+    entry = {position, obs.id}
+
+    Enum.reduce(scopes(obs), indexes, fn scope, acc ->
+      Map.update(acc, scope, :gb_sets.singleton(entry), &:gb_sets.add(entry, &1))
+    end)
+  end
+
   defp put_observation(state, observation) do
     %{
       state
       | observations: Map.put(state.observations, observation.id, observation),
-        order: state.order ++ [observation.id],
+        indexes: index(state.indexes, observation, state.sequence),
         ingest_keys: Map.put(state.ingest_keys, observation.ingest_key, observation.id),
-        ingest_order: state.ingest_order ++ [observation.ingest_key]
+        ingest_order: :queue.in(observation.ingest_key, state.ingest_order)
     }
   end
 
   defp enforce_retention(state, observation) do
+    [:all, project, session] = scopes(observation)
+
     state
-    |> retain_matching(
-      fn item ->
-        item.project_id == observation.project_id and item.session_id == observation.session_id
-      end,
-      state.limits.max_per_session
-    )
-    |> retain_matching(&(&1.project_id == observation.project_id), state.limits.max_per_project)
+    |> trim_scope(session, state.limits.max_per_session)
+    |> trim_scope(project, state.limits.max_per_project)
   end
 
-  defp retain_matching(state, predicate, max) do
-    matching_ids =
-      Enum.filter(state.order, fn id ->
-        case Map.get(state.observations, id) do
-          nil -> false
-          observation -> predicate.(observation)
-        end
-      end)
+  defp trim_scope(state, scope, limit) do
+    entries = Map.fetch!(state.indexes, scope)
 
-    drop_ids = Enum.take(matching_ids, max(length(matching_ids) - max, 0))
+    if :gb_sets.size(entries) > limit do
+      {_, id} = entry = :gb_sets.smallest(entries)
+      {old, observations} = Map.pop!(state.observations, id)
 
-    if drop_ids == [] do
-      state
+      indexes =
+        Enum.reduce(scopes(old), state.indexes, fn key, acc ->
+          remaining = :gb_sets.delete(entry, Map.fetch!(acc, key))
+
+          if :gb_sets.is_empty(remaining),
+            do: Map.delete(acc, key),
+            else: Map.put(acc, key, remaining)
+        end)
+
+      trim_scope(%{state | observations: observations, indexes: indexes}, scope, limit)
     else
-      drop_set = MapSet.new(drop_ids)
-
-      %{
-        state
-        | observations: Map.drop(state.observations, drop_ids),
-          order: Enum.reject(state.order, &MapSet.member?(drop_set, &1))
-      }
+      state
     end
   end
 
   defp enforce_ingest_key_retention(state) do
-    overflow = max(length(state.ingest_order) - state.limits.max_ingest_keys, 0)
-    {drop_keys, keep_keys} = Enum.split(state.ingest_order, overflow)
+    if map_size(state.ingest_keys) > state.limits.max_ingest_keys do
+      {{:value, key}, order} = :queue.out(state.ingest_order)
 
-    %{
+      enforce_ingest_key_retention(%{
+        state
+        | ingest_keys: Map.delete(state.ingest_keys, key),
+          ingest_order: order
+      })
+    else
       state
-      | ingest_keys: Map.drop(state.ingest_keys, drop_keys),
-        ingest_order: keep_keys
-    }
+    end
   end
 
   defp maybe_filter(items, _field, nil), do: items
@@ -409,17 +508,19 @@ defmodule ClaudeNotify.MemoryStore do
     data =
       :erlang.term_to_binary(%{
         schema_version: @schema_version,
+        sequence: state.sequence,
         observations: state.observations,
-        order: state.order,
+        order: ordered_ids(state),
         ingest_keys: state.ingest_keys,
-        ingest_order: state.ingest_order
+        ingest_order: :queue.to_list(state.ingest_order)
       })
 
     tmp_path = state.path <> ".tmp"
 
     with :ok <- File.mkdir_p(Path.dirname(state.path)),
-         :ok <- File.write(tmp_path, data),
+         :ok <- File.write(tmp_path, ""),
          :ok <- File.chmod(tmp_path, 0o600),
+         :ok <- File.write(tmp_path, data, [:sync]),
          :ok <- File.rename(tmp_path, state.path) do
       :ok
     end
@@ -432,7 +533,7 @@ defmodule ClaudeNotify.MemoryStore do
          {:ok, binary} <- File.read(path),
          {:ok, data} <- safe_decode(binary),
          {:ok, state} <- load_version(data) do
-      state
+      %{state | sequence: Map.get(data, :sequence, 0)}
     else
       false ->
         %__MODULE__{}
@@ -456,13 +557,25 @@ defmodule ClaudeNotify.MemoryStore do
        })
        when is_map(observations) and is_list(order) and is_map(ingest_keys) and
               is_list(ingest_order) do
+    # Older snapshots have no sequence. Positions below zero place the
+    # restored history before every journal entry, even on first migration.
+    indexes =
+      order
+      |> Enum.uniq()
+      |> Enum.with_index(-length(order))
+      |> Enum.reduce(%{}, fn {id, position}, acc ->
+        index(acc, Map.fetch!(observations, id), position)
+      end)
+
     {:ok,
      %__MODULE__{
        observations: observations,
-       order: order,
+       indexes: indexes,
        ingest_keys: ingest_keys,
-       ingest_order: ingest_order
+       ingest_order: :queue.from_list(ingest_order)
      }}
+  rescue
+    _ -> {:error, :invalid_index}
   end
 
   defp load_version(%{schema_version: version}), do: {:error, {:unsupported_schema, version}}

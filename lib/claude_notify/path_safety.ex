@@ -38,53 +38,50 @@ defmodule ClaudeNotify.PathSafety do
 
   def sanitize_transcript_path(_), do: nil
 
-  defp resolve_path(path) do
-    case realpath(path) do
-      {:ok, real} -> real
-      :error -> Path.expand(path)
-    end
+  # Walk components, including ancestor links such as /tmp on macOS.
+  # Resolve relative targets from their physical parent and bound link cycles.
+  def physical_path(path) do
+    [root | rest] = Path.split(Path.expand(path))
+    walk(root, rest, 40)
   end
 
-  # Recursively resolves symlinks to get the real filesystem path.
-  # Handles: symlinks at any depth, non-existent leaf files (resolves parent).
-  defp realpath(path) do
+  defp walk(parent, [], _), do: parent
+  defp walk(_, _, 0), do: nil
+  defp walk(parent, [".." | rest], depth), do: walk(Path.dirname(parent), rest, depth)
+  defp walk(parent, ["." | rest], depth), do: walk(parent, rest, depth)
+
+  defp walk(parent, [part | rest], depth) do
+    path = Path.join(parent, part)
+
     case File.read_link(path) do
       {:ok, target} ->
-        absolute_target =
-          if Path.type(target) == :absolute,
-            do: target,
-            else: Path.join(Path.dirname(path), target)
-
-        realpath(Path.expand(absolute_target))
-
-      {:error, :einval} ->
-        # Not a symlink — this component is real
-        {:ok, path}
-
-      {:error, :enoent} ->
-        # Doesn't exist — resolve parent, keep basename
-        parent = Path.dirname(path)
-
-        if parent == path do
-          {:ok, path}
-        else
-          case realpath(parent) do
-            {:ok, real_parent} -> {:ok, Path.join(real_parent, Path.basename(path))}
-            :error -> :error
-          end
+        case Path.split(target) do
+          ["/" | parts] -> walk("/", parts ++ rest, depth - 1)
+          parts -> walk(parent, parts ++ rest, depth - 1)
         end
 
-      {:error, _} ->
-        :error
+      {:error, :einval} ->
+        walk(path, rest, depth)
+
+      {:error, :enoent} ->
+        Path.join([path | rest])
+
+      _ ->
+        nil
     end
   end
+
+  defp resolve_path(path), do: physical_path(path)
+  defp allowed_path?(nil), do: false
 
   defp allowed_path?(path) do
     roots = Application.get_env(:claude_notify, :transcript_allowed_roots, ["/tmp"])
 
     Enum.any?(roots, fn root ->
-      expanded_root = Path.expand(root)
-      path == expanded_root or String.starts_with?(path, expanded_root <> "/")
+      expanded_root = physical_path(root)
+
+      is_binary(expanded_root) and
+        (path == expanded_root or String.starts_with?(path, expanded_root <> "/"))
     end)
   end
 end
