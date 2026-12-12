@@ -3,10 +3,166 @@ defmodule ClaudeNotify.EventHandlerTest do
 
   alias ClaudeNotify.{EventHandler, MemoryStore, ProjectRegistry, ProjectScope, SessionStore}
 
-  setup do
+  setup context do
     SessionStore.clear()
     MemoryStore.clear()
+    previous_options = Req.default_options()
+    test_pid = self()
+
+    Req.default_options(
+      plug: fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        message_id = System.unique_integer([:positive])
+        send(test_pid, {Path.basename(conn.request_path), Jason.decode!(body), message_id})
+        Req.Test.json(conn, %{ok: true, result: %{message_id: message_id}})
+      end
+    )
+
+    on_exit(fn -> Req.default_options(previous_options) end)
+
+    for key <- [:terminal_verbose, :terminal_diffs], context[key] do
+      previous = Application.get_env(:claude_notify, key, false)
+      Application.put_env(:claude_notify, key, true)
+      on_exit(fn -> Application.put_env(:claude_notify, key, previous) end)
+    end
+
     :ok
+  end
+
+  test "idle reminders do not create questions or replace a pending permission" do
+    session_id = "idle"
+    SessionStore.register_prompt(session_id, "run tests", "/tmp/project")
+    SessionStore.register_stop(session_id, "end_turn")
+    event = %{"session_id" => session_id, "event" => "notification"}
+
+    EventHandler.handle_event(Map.put(event, "message", "Claude is waiting for your input"))
+    assert SessionStore.get_session(session_id).status == :idle
+    refute_received {"sendMessage", _, _}
+
+    EventHandler.handle_event(
+      Map.merge(event, %{
+        "notification_type" => "permission_prompt",
+        "message" => "Allow tests?",
+        "git_diff" => "unrelated edit"
+      })
+    )
+
+    assert_received {"sendMessage", %{"text" => text, "reply_markup" => _}, mid}
+    assert text =~ "Allow tests"
+    refute text =~ "unrelated edit"
+
+    EventHandler.handle_event(
+      Map.merge(event, %{
+        "notification_type" => "idle_prompt",
+        "message" => "Waiting"
+      })
+    )
+
+    assert %{status: :waiting_input, pending_question_message_id: ^mid} =
+             SessionStore.get_session(session_id)
+
+    assert [%{role: :user}, %{role: :question, text: "Allow tests?"}] =
+             SessionStore.history(session_id)
+
+    refute_received {"sendMessage", _, _}
+  end
+
+  test "background task envelopes never become prompts or consume the next Telegram reply" do
+    event = %{"event" => "prompt", "session_id" => "task", "working_dir" => "/tmp/project"}
+    SessionStore.register_prompt("task", "start", "/tmp/project")
+    SessionStore.mark_telegram_prompt("task", "continue", 52)
+
+    body =
+      "  <task-notification>\n<task-id>job</task-id>\n<summary>" <> String.duplicate("x", 500)
+
+    EventHandler.handle_event(Map.put(event, "prompt", String.slice(body, 0, 500)))
+    assert %{prompt_count: 1, prompt_message_id: 52} = SessionStore.get_session("task")
+    assert [%{role: :user, text: "start"}] = SessionStore.history("task")
+    refute_received {"sendMessage", _, _}
+
+    EventHandler.handle_event(Map.put(event, "prompt", "continue"))
+    assert_received {"setMessageReaction", %{"message_id" => 52}, _}
+    refute_received {"sendMessage", _, _}
+
+    EventHandler.handle_event(Map.put(event, "prompt", "Explain <task-notification>"))
+    assert_received {"sendMessage", %{"text" => text}, _}
+    assert text =~ "Explain"
+  end
+
+  test "a turn delivers one final reply despite progress, a diff and a repeated Stop" do
+    path = Path.join("/tmp", "quiet-#{System.unique_integer([:positive])}.jsonl")
+    File.write!(path, "")
+    on_exit(fn -> File.rm(path) end)
+    event = %{"session_id" => "quiet", "working_dir" => "/tmp/project", "transcript_path" => path}
+    EventHandler.handle_event(Map.merge(event, %{"event" => "prompt", "prompt" => "check"}))
+    assert_received {"sendMessage", %{"text" => prompt}, mid}
+    assert prompt =~ "check"
+
+    append_assistant(path, "Inspecting the change")
+    EventHandler.handle_event(Map.merge(event, %{"event" => "tool_use", "tool_name" => "Skill"}))
+    refute ClaudeNotify.ActivityTracker.get_state("quiet")
+    refute_received {"sendMessage", _, _}
+
+    append_assistant(path, "Checking the result")
+    append_assistant(path, "Draft answer")
+
+    stop =
+      Map.merge(event, %{
+        "event" => "stop",
+        "assistant_response" => "All done",
+        "git_diff" => "unrelated edit"
+      })
+
+    EventHandler.handle_event(stop)
+    EventHandler.handle_event(stop)
+
+    assert_received {"sendMessage",
+                     %{
+                       "text" => "🤖 <b>Claude Code</b>\nAll done",
+                       "reply_parameters" => %{"message_id" => ^mid}
+                     }, reply_id}
+
+    assert SessionStore.lookup_session_by_message(reply_id) == "quiet"
+
+    assert Enum.map(SessionStore.history("quiet"), & &1.text) ==
+             ["check", "Inspecting the change", "Checking the result", "Draft answer", "All done"]
+
+    assert SessionStore.get_session("quiet").transcript_cursor == File.stat!(path).size
+    refute_received {"sendMessage", _, _}
+  end
+
+  test "a silent normal stop stays silent, but a failure is reported" do
+    event = %{"event" => "stop", "session_id" => "silent"}
+    EventHandler.handle_event(event)
+    refute_received {"sendMessage", _, _}
+    EventHandler.handle_event(Map.put(event, "stop_reason", "error"))
+    assert_received {"sendMessage", %{"text" => text}, _}
+    assert text =~ "error"
+  end
+
+  @tag terminal_verbose: true
+  test "live updates are opt-in and Stop does not repeat a streamed answer" do
+    path = Path.join("/tmp", "live-#{System.unique_integer([:positive])}.jsonl")
+    File.write!(path, "")
+    on_exit(fn -> File.rm(path) end)
+    event = %{"session_id" => "live", "working_dir" => "/tmp/project", "transcript_path" => path}
+    EventHandler.handle_event(Map.put(event, "event", "session_start"))
+    append_assistant(path, "Checking")
+    append_assistant(path, "Done")
+    EventHandler.handle_event(Map.merge(event, %{"event" => "tool_use", "tool_name" => "Read"}))
+    assert_received {"sendMessage", %{"text" => "🤖 <b>Claude Code</b>\nChecking"}, _}
+    assert_received {"sendMessage", %{"text" => "🤖 <b>Claude Code</b>\nDone"}, _}
+
+    EventHandler.handle_event(
+      Map.merge(event, %{"event" => "stop", "assistant_response" => "Done"})
+    )
+
+    refute_received {"sendMessage", _, _}
+  end
+
+  defp append_assistant(path, text) do
+    line = Jason.encode!(%{"message" => %{"role" => "assistant", "content" => text}})
+    File.write!(path, line <> "\n", [:append])
   end
 
   test "session_start lists a new session as idle before its first prompt" do
@@ -160,7 +316,7 @@ defmodule ClaudeNotify.EventHandlerTest do
     assert SessionStore.get_session("test-sess").status == :idle
   end
 
-  test "handle_event with stop for untracked session still sends notification" do
+  test "stop for an untracked session still registers the session" do
     params = %{
       "event" => "stop",
       "session_id" => "unknown-sess",
@@ -168,8 +324,9 @@ defmodule ClaudeNotify.EventHandlerTest do
       "working_dir" => "/tmp/project"
     }
 
-    result = EventHandler.handle_event(params)
-    assert result != {:error, :unknown_event}
+    assert :ok = EventHandler.handle_event(params)
+    assert SessionStore.get_session("unknown-sess").status == :idle
+    refute_received {"sendMessage", _, _}
   end
 
   test "session_end removes an idle session" do
@@ -189,7 +346,8 @@ defmodule ClaudeNotify.EventHandlerTest do
     assert result == {:error, :unknown_event}
   end
 
-  test "tool_use event tracks via ActivityTracker" do
+  @tag terminal_verbose: true
+  test "verbose tool_use tracks via ActivityTracker" do
     SessionStore.register_prompt("test-sess", "hello", "/tmp/test")
 
     EventHandler.handle_event(%{
@@ -203,6 +361,8 @@ defmodule ClaudeNotify.EventHandlerTest do
 
     session = SessionStore.get_session("test-sess")
     assert session.prompt_count == 1
+    assert %{action_count: 1} = ClaudeNotify.ActivityTracker.get_state("test-sess")
+    ClaudeNotify.ActivityTracker.end_session("test-sess")
   end
 
   test "notification event updates session status to waiting_input" do
@@ -327,6 +487,19 @@ defmodule ClaudeNotify.EventHandlerTest do
              entry.role == :assistant and entry.text == "I found the failing path."
            end)
 
+    assert_received {"sendMessage", %{"text" => prompt}, _}
+    assert prompt =~ "inspect the issue"
+    refute_received {"sendMessage", _, _}
+
+    EventHandler.handle_event(%{
+      "event" => "stop",
+      "session_id" => "stream-sess",
+      "assistant_response" => "I found the failing path."
+    })
+
+    assert_received {"sendMessage", %{"text" => "🤖 <b>Codex</b>\nI found the failing path."}, _}
+    refute_received {"sendMessage", _, _}
+
     File.rm(transcript_path)
   end
 
@@ -361,6 +534,9 @@ defmodule ClaudeNotify.EventHandlerTest do
 
     EventHandler.handle_event(params)
     assert SessionStore.get_session("transcript-sess").status == :idle
+
+    assert_received {"sendMessage",
+                     %{"text" => "🤖 <b>Claude Code</b>\nI added the error handling."}, _}
 
     File.rm(transcript_path)
   end
@@ -422,7 +598,8 @@ defmodule ClaudeNotify.EventHandlerTest do
     File.rm(transcript_path)
   end
 
-  test "Skill tool_use sends skill card message" do
+  @tag terminal_verbose: true
+  test "verbose Skill tool_use sends skill card message" do
     SessionStore.register_prompt("skill-sess", "hello", "/tmp/test")
 
     EventHandler.handle_event(%{
@@ -436,9 +613,13 @@ defmodule ClaudeNotify.EventHandlerTest do
 
     session = SessionStore.get_session("skill-sess")
     assert session.status == :active
+    assert_received {"sendMessage", %{"text" => text}, _}
+    assert text =~ "brainstorming"
+    ClaudeNotify.ActivityTracker.end_session("skill-sess")
   end
 
-  test "Task tool_use with subagent_type sends agent delegation card" do
+  @tag terminal_verbose: true
+  test "verbose Task tool_use with subagent_type sends agent delegation card" do
     SessionStore.register_prompt("agent-sess", "hello", "/tmp/test")
 
     EventHandler.handle_event(%{
@@ -452,9 +633,13 @@ defmodule ClaudeNotify.EventHandlerTest do
 
     session = SessionStore.get_session("agent-sess")
     assert session.status == :active
+    assert_received {"sendMessage", %{"text" => text}, _}
+    assert text =~ "Explore"
+    ClaudeNotify.ActivityTracker.end_session("agent-sess")
   end
 
-  test "EnterPlanMode tool_use sends plan mode card" do
+  @tag terminal_verbose: true
+  test "verbose EnterPlanMode tool_use sends plan mode card" do
     SessionStore.register_prompt("plan-sess", "hello", "/tmp/test")
 
     EventHandler.handle_event(%{
@@ -468,12 +653,14 @@ defmodule ClaudeNotify.EventHandlerTest do
 
     session = SessionStore.get_session("plan-sess")
     assert session.status == :active
+    assert_received {"sendMessage", %{"text" => text}, _}
+    assert text =~ "Entering plan mode"
+    ClaudeNotify.ActivityTracker.end_session("plan-sess")
   end
 
   test "regular tools do not send rich card messages" do
     SessionStore.register_prompt("regular-sess", "hello", "/tmp/test")
 
-    # Read tool should NOT produce a rich card, only activity tracking
     EventHandler.handle_event(%{
       "event" => "tool_use",
       "session_id" => "regular-sess",
@@ -485,9 +672,11 @@ defmodule ClaudeNotify.EventHandlerTest do
 
     session = SessionStore.get_session("regular-sess")
     assert session.status == :active
+    refute_received {"sendMessage", _, _}
   end
 
-  test "stop event with git_diff sends diff before session becomes idle" do
+  @tag terminal_diffs: true
+  test "stop event sends an opted-in diff" do
     SessionStore.register_prompt("test-sess", "hello", "/tmp/test")
 
     EventHandler.handle_event(%{
@@ -499,6 +688,9 @@ defmodule ClaudeNotify.EventHandlerTest do
     })
 
     assert SessionStore.get_session("test-sess").status == :idle
+    assert_received {"sendMessage", %{"text" => text}, _}
+    assert text =~ "1 file changed"
+    refute_received {"sendMessage", _, _}
   end
 
   test "prompt event attempts to set 👀 reaction" do
@@ -514,7 +706,8 @@ defmodule ClaudeNotify.EventHandlerTest do
     assert session != nil
   end
 
-  test "tool_use event attempts 🔥 reaction when prompt_message_id exists" do
+  @tag terminal_verbose: true
+  test "verbose tool_use sends a 🔥 reaction when prompt_message_id exists" do
     SessionStore.register_prompt("react-tool-sess", "hello", "/tmp/test")
     SessionStore.set_prompt_message_id("react-tool-sess", 99)
 
@@ -529,6 +722,8 @@ defmodule ClaudeNotify.EventHandlerTest do
 
     session = SessionStore.get_session("react-tool-sess")
     assert session.status == :active
+    assert_received {"setMessageReaction", %{"reaction" => [%{"emoji" => "🔥"}]}, _}
+    ClaudeNotify.ActivityTracker.end_session("react-tool-sess")
   end
 
   test "stop event attempts 👍 reaction on normal stop" do

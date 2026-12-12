@@ -1,7 +1,7 @@
 defmodule ClaudeNotify.SessionStore do
   use GenServer
 
-  alias ClaudeNotify.TerminalInjector
+  alias ClaudeNotify.{TerminalInjector, TerminalOutput}
 
   @stale_interval :timer.minutes(30)
   @stale_threshold :timer.hours(24)
@@ -113,13 +113,20 @@ defmodule ClaudeNotify.SessionStore do
     GenServer.call(__MODULE__, {:checkpoint_transcript, session_id, transcript_path, cursor})
   end
 
-  @doc "Records newly observed assistant messages and advances the transcript cursor."
+  @doc "Records and returns all new assistant messages for live delivery."
   def record_assistant_messages(session_id, transcript_path, cursor, messages)
       when is_integer(cursor) and cursor >= 0 and is_list(messages) do
-    GenServer.call(
-      __MODULE__,
-      {:record_assistant_messages, session_id, transcript_path, cursor, messages}
-    )
+    record_transcript(session_id, {transcript_path, cursor}, messages, :live)
+  end
+
+  @doc """
+  Advances the transcript cursor and saves bounded history. Returns the full
+  texts to send, deduplicated per turn. A history-only observation must not
+  consume a later Stop hook's delivery of the same text.
+  """
+  def record_transcript(session_id, checkpoint, messages, delivery)
+      when is_list(messages) and delivery in [:history, :final, :live] do
+    GenServer.call(__MODULE__, {:record_transcript, session_id, checkpoint, messages, delivery})
   end
 
   @doc "Returns the newest bounded normalized chat entries for a terminal session."
@@ -480,7 +487,7 @@ defmodule ClaudeNotify.SessionStore do
 
   @impl true
   def handle_call(
-        {:record_assistant_messages, session_id, transcript_path, cursor, messages},
+        {:record_transcript, session_id, checkpoint, messages, delivery},
         _from,
         state
       ) do
@@ -489,8 +496,14 @@ defmodule ClaudeNotify.SessionStore do
         {:reply, {:error, :not_found}, state}
 
       session ->
-        {updated, accepted} = append_new_assistant_messages(session, messages)
-        updated = put_transcript_cursor(updated, transcript_path, cursor)
+        {updated, accepted} = append_new_assistant_messages(session, messages, delivery)
+
+        updated =
+          case checkpoint do
+            {path, cursor} -> put_transcript_cursor(updated, path, cursor)
+            nil -> updated
+          end
+
         new_state = %{state | sessions: Map.put(state.sessions, session_id, updated)}
         persist(new_state)
         {:reply, {:ok, accepted}, new_state}
@@ -502,7 +515,7 @@ defmodule ClaudeNotify.SessionStore do
     history =
       case Map.get(state.sessions, session_id) do
         nil -> []
-        session -> session |> Map.get(:history, []) |> Enum.take(-limit)
+        session -> session |> TerminalOutput.history() |> Enum.take(-limit)
       end
 
     {:reply, history, state}
@@ -620,27 +633,29 @@ defmodule ClaudeNotify.SessionStore do
     |> Map.put(:transcript_cursor_path, transcript_path)
   end
 
-  defp append_new_assistant_messages(session, messages) do
-    Enum.reduce(messages, {session, []}, fn message, {current, accepted} ->
-      text = normalize_history_text(message)
-      fingerprint = text_fingerprint(text)
+  defp append_new_assistant_messages(session, messages, delivery) do
+    texts = messages |> Enum.map(&String.trim/1) |> Enum.reject(&(&1 == ""))
+    updated = Enum.reduce(texts, session, &append_history_entry(&2, :assistant, &1))
 
-      cond do
-        text == "" ->
-          {current, accepted}
-
-        fingerprint == current[:last_assistant_fingerprint] ->
-          {current, accepted}
-
-        true ->
-          updated =
-            current
-            |> append_history_entry(:assistant, text)
-            |> Map.put(:last_assistant_fingerprint, fingerprint)
-
-          {updated, accepted ++ [text]}
+    candidates =
+      case delivery do
+        :history -> []
+        :final -> Enum.take(texts, -1)
+        :live -> texts
       end
-    end)
+
+    {accepted, updated} =
+      Enum.map_reduce(candidates, updated, fn text, current ->
+        fingerprint = text_fingerprint(text)
+
+        if fingerprint == current[:last_assistant_fingerprint] do
+          {nil, current}
+        else
+          {text, Map.put(current, :last_assistant_fingerprint, fingerprint)}
+        end
+      end)
+
+    {updated, Enum.reject(accepted, &is_nil/1)}
   end
 
   defp append_history_entry(session, role, text) do
@@ -736,7 +751,8 @@ defmodule ClaudeNotify.SessionStore do
         data
         |> Map.get(:sessions, %{})
         |> Enum.map(fn {session_id, session} ->
-          {session_id, Map.put_new(session, :history, [])}
+          session = Map.put_new(session, :history, [])
+          {session_id, TerminalOutput.restore_session(session)}
         end)
         |> Map.new()
         |> filter_terminal_sessions()
@@ -768,6 +784,12 @@ defmodule ClaudeNotify.SessionStore do
   end
 
   defp safe_decode(binary) do
+    # A cold VM may not yet know the atom keys added by the hook and reply
+    # handlers (e.g. :session_source). Load their schemas before safe decoding
+    # so valid sessions and Telegram reply routes survive a launchd restart.
+    Code.ensure_loaded!(ClaudeNotify.ProjectScope.Scope)
+    Code.ensure_loaded!(ClaudeNotify.EventHandler)
+    Code.ensure_loaded!(ClaudeNotify.TelegramPoller)
     {:ok, :erlang.binary_to_term(binary, [:safe])}
   rescue
     ArgumentError -> :error

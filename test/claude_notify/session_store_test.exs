@@ -278,6 +278,50 @@ defmodule ClaudeNotify.SessionStoreTest do
     assert session.transcript_cursor_path == "/tmp/chat.jsonl"
   end
 
+  test "the history cap does not truncate outgoing replies or hide distinct endings" do
+    SessionStore.register_prompt("long", "hello", "/tmp/project")
+    prefix = String.duplicate("é", 3_100)
+    first = prefix <> " first"
+    second = prefix <> " second"
+    assert {:ok, [^first]} = SessionStore.record_transcript("long", nil, [first], :final)
+    assert {:ok, [^second]} = SessionStore.record_transcript("long", nil, [second], :final)
+    assert {:ok, []} = SessionStore.record_transcript("long", nil, [second], :final)
+    assert byte_size(List.last(SessionStore.history("long")).text) <= 6_000
+
+    SessionStore.register_prompt("long", "repeat", "/tmp/project")
+    assert {:ok, [^second]} = SessionStore.record_transcript("long", nil, [second], :final)
+  end
+
+  @tag :tmp_dir
+  test "restore clears legacy idle questions and keeps real permissions", %{tmp_dir: dir} do
+    path = Path.join(dir, "sessions.dat")
+
+    session = %{
+      engine: "claude",
+      tty_path: "/dev/ttys006",
+      status: :waiting_input,
+      pending_question_message_id: 32,
+      session_source: "startup"
+    }
+
+    sessions =
+      for {id, text} <- [{"a", "Claude is waiting for your input"}, {"b", "Allow tests?"}],
+          into: %{} do
+        {id, Map.put(session, :history, [%{role: :question, text: text}])}
+      end
+
+    File.write!(path, :erlang.term_to_binary(%{sessions: sessions}))
+    store = start_supervised!({SessionStore, name: nil, path: path})
+
+    assert %{
+             "a" => %{status: :idle, pending_question_message_id: nil},
+             "b" => %{status: :waiting_input, pending_question_message_id: 32}
+           } = GenServer.call(store, :all_sessions)
+
+    assert [] = GenServer.call(store, {:history, "a", 12})
+    assert [%{text: "Allow tests?"}] = GenServer.call(store, {:history, "b", 12})
+  end
+
   test "sessions and reply routing survive a store restart" do
     path = Path.join(System.tmp_dir!(), "session-store-#{System.unique_integer([:positive])}.dat")
 
@@ -295,11 +339,11 @@ defmodule ClaudeNotify.SessionStoreTest do
     GenServer.call(store, {:bind_chat, 123_456, "persisted"})
 
     GenServer.call(store, {
-      :record_assistant_messages,
+      :record_transcript,
       "persisted",
-      "/tmp/chat.jsonl",
-      42,
-      ["still here"]
+      {"/tmp/chat.jsonl", 42},
+      ["still here"],
+      :live
     })
 
     GenServer.call(store, {:lookup_message, 0})

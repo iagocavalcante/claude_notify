@@ -4,9 +4,9 @@ Elixir app that sends interactive Telegram notifications for Claude Code and Cod
 
 ## Features
 
-- **Meaningful live chat** — assistant commentary and final answers appear as they are produced, while raw per-tool noise stays in one edit-in-place activity card
-- **Edit-in-place activity** — a single message is updated silently showing what the agent is currently doing (tool name, file paths)
-- **Consolidated diffs** — `git diff` shown inline before permission prompts and at session end so you see exactly what changed
+- **Quiet terminal chat** — Telegram shows your prompts, permission requests and final answers. Claude Code idle reminders and internal task notifications stay out of the chat.
+- **Optional live progress** — follow assistant commentary, tool activity and task cards as the agent works, or review recent messages with `/history`
+- **Optional terminal diffs** — opt in to sharing working-tree changes at permission requests and turn completion
 - **Reply-to-session** — reply to any message to send text to that session's terminal (no need to `/select` first)
 - **Restart-safe terminal companion** — the selected Claude/Codex terminal, transcript cursor, reply routing, and bounded recent chat survive bot restarts
 - **Interactive approvals** — respond to permission prompts with Yes / No / Yes (don't ask) / Esc directly from Telegram; answered prompts keep the result visible and remove stale buttons
@@ -175,7 +175,16 @@ This table also drives Telegram's native "/" command menu, which self-registers 
 
 Reply to any terminal message to send text to that terminal session. Selecting or replying to a terminal makes it the persistent destination for that Telegram chat, including after Claude Notify restarts. If only one session is open, it is auto-selected. A successful Telegram prompt is not echoed by the bot; assistant messages reply to the original Telegram message. Standalone `yes`, `no`, `yes!`, `esc`, or a digit from `1` to `9` uses the same direct response keystroke as the matching permission button.
 
-Already-running Claude Code and Codex terminals do not need to be relaunched. Use `/sessions` once, select the existing terminal, and continue chatting. At the next lifecycle hook Claude Notify attaches to the transcript without replaying the old conversation, then forwards newly written assistant commentary and answers incrementally. `/history` shows the bounded chat captured since attachment.
+Already-running Claude Code and Codex terminals do not need to be relaunched. Use `/sessions` once, select the existing terminal, and continue chatting. At the next lifecycle hook Claude Notify attaches to the transcript without replaying the old conversation. `/history` shows recent messages, including intermediate assistant commentary.
+
+By default, each turn sends the final answer from the Stop hook, falling back to the latest new assistant text in the transcript. Long answers may span multiple Telegram messages. An empty successful Stop updates the session status silently. Permission requests and failures still surface immediately.
+
+To enable extra terminal output, set either option in `.env` and restart Claude Notify. These options are independent of dispatcher jobs and `/watch`.
+
+| Setting | What Telegram receives |
+| --- | --- |
+| `CLAUDE_NOTIFY_TERMINAL_VERBOSE=true` | Live assistant commentary, tool activity, task cards and session start messages |
+| `CLAUDE_NOTIFY_TERMINAL_DIFFS=true` | A diff stat and up to 200 lines of unstaged changes before permission requests and at the end of each turn. These can include unrelated edits or sensitive data. |
 
 Registered bot commands in the table above are handled by Claude Notify. Every other slash command is forwarded verbatim to the selected destination, so project skills such as `/post-shorts make three variants` work like they do in Claude Code. A selected terminal session receives the text in its existing Terminal.app tab. A selected project behaves as a durable chat: the first message creates an isolated dispatcher workspace, later messages resume it, and follow-ups sent while the agent is busy run sequentially from a bounded durable queue.
 
@@ -733,13 +742,14 @@ This covers the hook → Telegram → terminal-injection pipeline. For the job d
 | `Router` | Plug HTTP server — receives hook events on `POST /api/events` and signed startup claims on `POST /api/context` |
 | `EventAuth` | Verifies webhook timestamp + HMAC signature and replay protection |
 | `EventHandler` | Routes events to session store and Telegram |
+| `TerminalOutput` | Filters automatic Claude Code events and controls optional terminal notifications |
 | `SessionStore` | Persistent GenServer tracking terminal metadata, Telegram bindings, transcript cursors, reply routing, and bounded chat history |
 | `Telegram` | Telegram Bot API client (send messages, inline keyboards, long polling) |
 | `TelegramPoller` | GenServer polling `getUpdates`, validating `chat_id`, and handling buttons/text commands |
 | `ConversationStore` | Persists project-chat selection, active job/worktree chain, and bounded queued turns |
 | `TerminalInjector` | AppleScript injection into Terminal.app by TTY path (clipboard paste for text input) |
 | `MessageFormatter` | MarkdownV2 formatted messages with emoji tool icons |
-| `TranscriptReader` | Incrementally tails Claude Code and Codex JSONL transcripts from restart-safe byte cursors; Stop payloads remain the compatibility fallback |
+| `TranscriptReader` | Tracks Claude Code and Codex JSONL transcripts across restarts and supplies replies when a Stop hook lacks a final answer |
 | `PathSafety` | Sanitizes externally provided paths (e.g., transcript paths) |
 | `HandoffStore` / `StartupContext` | Persist typed checkpoints and claim/render bounded untrusted context |
 | `MemoryPages` | Writes project Markdown pages and owns the rebuildable SQLite FTS5 index |
@@ -750,8 +760,8 @@ This covers the hook → Telegram → terminal-injection pipeline. For the job d
 | Hook | Event | What it sends |
 |------|-------|---------------|
 | `claude-notify-prompt.sh` | `UserPromptSubmit` | Session ID, prompt text, working dir, TTY path |
-| `claude-notify-stop.sh` | `Stop` | Session ID, stop reason, working dir |
-| `claude-notify-notify.sh` | Claude `Notification` / Codex `PermissionRequest` | Session ID, permission message, TTY path |
+| `claude-notify-stop.sh` | `Stop` | Session ID, stop reason, working dir, final answer, optional diff |
+| `claude-notify-notify.sh` | Claude `Notification` / Codex `PermissionRequest` | Session ID, notification type, permission message, TTY path, optional diff |
 | `claude-notify-tool.sh` | `PostToolUse` | Session ID, tool name, input, output |
 
 The same scripts support both agents and tag every event as `claude` or `codex`. All hooks send signed requests with:

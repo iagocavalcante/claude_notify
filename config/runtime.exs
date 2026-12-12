@@ -46,6 +46,9 @@ if config_env() != :test do
     telegram_chat_id: Dotenvy.env!("TELEGRAM_CHAT_ID", :string),
     webhook_secret: Dotenvy.env!("CLAUDE_NOTIFY_WEBHOOK_SECRET", :string),
     workspace_roots: workspace_roots,
+    terminal_verbose:
+      parse_bool.(Dotenvy.env!("CLAUDE_NOTIFY_TERMINAL_VERBOSE", :string, ""), false),
+    terminal_diffs: parse_bool.(Dotenvy.env!("CLAUDE_NOTIFY_TERMINAL_DIFFS", :string, ""), false),
     claude_chrome_enabled: parse_bool.(System.get_env("CLAUDE_NOTIFY_CLAUDE_CHROME"), false),
     memory_capture_enabled: parse_bool.(System.get_env("CLAUDE_NOTIFY_MEMORY_CAPTURE"), true),
     memory_briefing_injection:

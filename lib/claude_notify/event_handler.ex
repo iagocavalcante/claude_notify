@@ -2,6 +2,7 @@ defmodule ClaudeNotify.EventHandler do
   require Logger
 
   @session_opt_keys ~w(tty_path tmux_pane tmux_socket term_session_id transcript_path engine)
+  @failure_reasons ~w(error crash failed)
 
   alias ClaudeNotify.{
     SessionStore,
@@ -9,11 +10,21 @@ defmodule ClaudeNotify.EventHandler do
     Telegram,
     ActivityTracker,
     TaskTracker,
+    TerminalOutput,
+    TranscriptReader,
     Dashboard,
     ProjectScope,
     MemoryCapture,
     Continuity
   }
+
+  def handle_event(%{"event" => "prompt"} = params) do
+    if TerminalOutput.task_notification?(params), do: :ok, else: handle_prompt(params)
+  end
+
+  def handle_event(%{"event" => "notification"} = params) do
+    if TerminalOutput.idle_notification?(params), do: :ok, else: handle_notification(params)
+  end
 
   def handle_event(%{"event" => "session_start"} = params) do
     session_id = params["session_id"]
@@ -31,37 +42,6 @@ defmodule ClaudeNotify.EventHandler do
     MemoryCapture.terminal(params, SessionStore.get_session(session_id))
     Dashboard.refresh()
     :ok
-  end
-
-  def handle_event(%{"event" => "prompt"} = params) do
-    session_id = params["session_id"]
-    prompt = params["prompt"] || ""
-    working_dir = params["working_dir"] || "unknown"
-
-    opts =
-      params
-      |> Map.take(@session_opt_keys)
-      |> attach_project_scope(session_id, working_dir)
-      |> sanitize_opts()
-
-    {action, session} = SessionStore.register_prompt(session_id, prompt, working_dir, opts)
-    MemoryCapture.terminal(params, session)
-
-    case action do
-      :new_session ->
-        message = MessageFormatter.session_started_compact(session)
-        notify_and_register(message, session_id)
-        Dashboard.refresh()
-
-      :prompt_update ->
-        Dashboard.refresh()
-        :ok
-    end
-
-    # A Telegram-authored prompt is already visible in the chat. Claim it as
-    # this turn's reply target instead of sending a duplicate bot echo.
-    send_prompt_echo(session_id, prompt)
-    checkpoint_transcript(session_id, params["transcript_path"])
   end
 
   def handle_event(%{"event" => "stop"} = params) do
@@ -87,20 +67,12 @@ defmodule ClaudeNotify.EventHandler do
     # React 👍 or 😱 based on stop reason
     react_on_stop(session_id, stop_reason)
 
-    # Resolve transcript path: from params or from session store
-    resolved_transcript = resolve_transcript_path(transcript_path, session_id)
-
-    transcript_messages = drain_transcript(session_id, resolved_transcript)
-
-    fallback_messages =
-      deliver_assistant_candidates(session_id, [nonempty(params["assistant_response"])])
-
-    delivered_messages = transcript_messages ++ fallback_messages
-
-    assistant_response =
-      nonempty(params["assistant_response"]) ||
-        List.last(transcript_messages) ||
-        latest_assistant_history(session_id)
+    {assistant_response, delivered_messages} =
+      drain_transcript(
+        session_id,
+        transcript_path,
+        {:stop, nonempty(params["assistant_response"])}
+      )
 
     session_before_stop = SessionStore.get_session(session_id)
 
@@ -113,7 +85,7 @@ defmodule ClaudeNotify.EventHandler do
     {_action, session} = SessionStore.register_stop(session_id, stop_reason)
     maybe_send_diff(git_diff, session_id)
 
-    if delivered_messages == [] do
+    if delivered_messages == [] and stop_reason in @failure_reasons do
       message = MessageFormatter.session_stopped_compact(session)
       notify_and_register(message, session_id)
     end
@@ -150,10 +122,43 @@ defmodule ClaudeNotify.EventHandler do
     MemoryCapture.terminal(params, SessionStore.get_session(session_id))
     drain_transcript(session_id, params["transcript_path"])
 
-    # React 🔥 on prompt message to show Claude is working
-    maybe_react_tool(session_id)
+    if TerminalOutput.verbose?() do
+      maybe_react_tool(session_id)
+      track_tool(session_id, tool_name, tool_input)
+    end
 
-    # Send rich card for structural tools
+    :ok
+  end
+
+  def handle_event(params) do
+    Logger.warning("Unknown event: #{inspect(params["event"])}")
+    {:error, :unknown_event}
+  end
+
+  defp handle_prompt(params) do
+    session_id = params["session_id"]
+    prompt = params["prompt"] || ""
+    working_dir = params["working_dir"] || "unknown"
+
+    opts =
+      params
+      |> Map.take(@session_opt_keys)
+      |> attach_project_scope(session_id, working_dir)
+      |> sanitize_opts()
+
+    {action, session} = SessionStore.register_prompt(session_id, prompt, working_dir, opts)
+    checkpoint_transcript(session_id, params["transcript_path"])
+    MemoryCapture.terminal(params, session)
+
+    if action == :new_session and TerminalOutput.verbose?() do
+      notify_and_register(MessageFormatter.session_started_compact(session), session_id)
+    end
+
+    Dashboard.refresh()
+    send_prompt_echo(session_id, prompt)
+  end
+
+  defp track_tool(session_id, tool_name, tool_input) do
     maybe_send_structural_card(tool_name, tool_input, session_id)
 
     detail = extract_tool_detail(tool_name, tool_input)
@@ -166,7 +171,7 @@ defmodule ClaudeNotify.EventHandler do
     })
   end
 
-  def handle_event(%{"event" => "notification"} = params) do
+  defp handle_notification(params) do
     session_id = params["session_id"]
     message = params["message"] || ""
     working_dir = params["working_dir"] || "unknown"
@@ -228,11 +233,6 @@ defmodule ClaudeNotify.EventHandler do
     Dashboard.refresh()
   end
 
-  def handle_event(params) do
-    Logger.warning("Unknown event: #{inspect(params)}")
-    {:error, :unknown_event}
-  end
-
   # -- Private helpers --
 
   defp notification_buttons(session_id) do
@@ -276,9 +276,11 @@ defmodule ClaudeNotify.EventHandler do
   defp maybe_send_diff("", _session_id), do: :ok
 
   defp maybe_send_diff(git_diff, session_id) when is_binary(git_diff) do
-    case MessageFormatter.diff_summary(git_diff) do
-      nil -> :ok
-      message -> notify_and_register(message, session_id)
+    if TerminalOutput.diffs?() do
+      case MessageFormatter.diff_summary(git_diff) do
+        nil -> :ok
+        message -> notify_and_register(message, session_id)
+      end
     end
   end
 
@@ -377,7 +379,7 @@ defmodule ClaudeNotify.EventHandler do
         :ok
 
       mid ->
-        emoji = if stop_reason in ["error", "crash"], do: "😱", else: "👍"
+        emoji = if stop_reason in @failure_reasons, do: "😱", else: "👍"
         Telegram.set_message_reaction(mid, emoji)
     end
   end
@@ -402,73 +404,42 @@ defmodule ClaudeNotify.EventHandler do
         :ok
 
       path ->
-        case ClaudeNotify.TranscriptReader.position(path) do
+        case TranscriptReader.position(path) do
           {:ok, cursor} -> SessionStore.checkpoint_transcript(session_id, path, cursor)
           :error -> :ok
         end
     end
   end
 
-  defp drain_transcript(session_id, transcript_path) do
-    case resolve_transcript_path(transcript_path, session_id) do
-      nil ->
-        []
-
-      path ->
-        session = SessionStore.get_session(session_id) || %{}
-
-        cursor =
-          if session[:transcript_cursor_path] == path,
-            do: session[:transcript_cursor],
-            else: nil
-
-        case ClaudeNotify.TranscriptReader.assistant_messages_since(path, cursor) do
-          {:ok, messages, next_cursor} ->
-            case SessionStore.record_assistant_messages(
-                   session_id,
-                   path,
-                   next_cursor,
-                   messages
-                 ) do
-              {:ok, accepted} ->
-                Enum.each(accepted, &notify_agent_response(&1, session_id))
-                accepted
-
-              {:error, :not_found} ->
-                []
-            end
-
-          :error ->
-            []
-        end
-    end
-  end
-
-  defp deliver_assistant_candidates(session_id, candidates) do
+  defp drain_transcript(session_id, transcript_path, phase \\ :progress) do
+    path = resolve_transcript_path(transcript_path, session_id)
     session = SessionStore.get_session(session_id) || %{}
-    path = session[:transcript_cursor_path] || session[:transcript_path] || ""
-    cursor = session[:transcript_cursor] || 0
+    cursor = if session[:transcript_cursor_path] == path, do: session[:transcript_cursor]
 
-    messages = Enum.reject(candidates, &is_nil/1)
+    {messages, checkpoint} =
+      case TranscriptReader.assistant_messages_since(path, cursor) do
+        {:ok, messages, next_cursor} -> {messages, {path, next_cursor}}
+        :error -> {[], nil}
+      end
 
-    case SessionStore.record_assistant_messages(session_id, path, cursor, messages) do
-      {:ok, accepted} ->
-        Enum.each(accepted, &notify_agent_response(&1, session_id))
-        accepted
+    # The Stop payload is authoritative when present. Record it together with
+    # the transcript so a single turn never fans out into competing answers.
+    {texts, delivery} =
+      case phase do
+        :progress -> {messages, :history}
+        {:stop, response} -> {messages ++ List.wrap(response), :final}
+      end
 
-      {:error, :not_found} ->
-        []
-    end
-  end
+    delivery = if TerminalOutput.verbose?(), do: :live, else: delivery
 
-  defp latest_assistant_history(session_id) do
-    session_id
-    |> SessionStore.history(12)
-    |> Enum.reverse()
-    |> Enum.find_value(fn
-      %{role: :assistant, text: text} -> text
-      _entry -> nil
-    end)
+    accepted =
+      case SessionStore.record_transcript(session_id, checkpoint, texts, delivery) do
+        {:ok, accepted} -> accepted
+        {:error, :not_found} -> []
+      end
+
+    Enum.each(accepted, &notify_agent_response(&1, session_id))
+    {List.last(texts), accepted}
   end
 
   defp nonempty(text) when is_binary(text) do

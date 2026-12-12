@@ -8,6 +8,19 @@ if [ -f "$ENV_FILE" ]; then
   set +a
 fi
 
+# A working-tree diff can include unrelated edits. Only collect it on opt-in.
+terminal_diff() {
+  case "${CLAUDE_NOTIFY_TERMINAL_DIFFS:-}" in
+    1|true|yes|on) ;;
+    *) return 0 ;;
+  esac
+
+  git rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  git diff --stat 2>/dev/null | head -20
+  printf '\n'
+  git diff 2>/dev/null | head -200
+}
+
 post_event_payload() {
   local payload="$1"
   local secret="${CLAUDE_NOTIFY_WEBHOOK_SECRET:-}"

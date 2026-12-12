@@ -10,21 +10,10 @@ TERM_SID="${TERM_SESSION_ID:-unknown}"
 TTY_PATH="$(resolve_terminal_tty "$(payload_cwd "$INPUT")")"
 [ "$TTY_PATH" = "unknown" ] && exit 0
 
-# Capture git diff for the working directory
-WORKING_DIR="${PWD}"
-GIT_DIFF=""
-if command -v git &>/dev/null && git -C "$WORKING_DIR" rev-parse --is-inside-work-tree &>/dev/null 2>&1; then
-  GIT_DIFF_STAT=$(git -C "$WORKING_DIR" diff --stat 2>/dev/null | head -20)
-  GIT_DIFF_CONTENT=$(git -C "$WORKING_DIR" diff 2>/dev/null | head -200)
-  if [ -n "$GIT_DIFF_STAT" ] || [ -n "$GIT_DIFF_CONTENT" ]; then
-    GIT_DIFF="${GIT_DIFF_STAT}
-
-${GIT_DIFF_CONTENT}"
-  fi
-fi
+GIT_DIFF="$(terminal_diff)"
 
 # Extract all useful fields from stdin JSON, passing shell vars as argv
-PAYLOAD=$(echo "$INPUT" | python3 -c '
+PAYLOAD=$(printf '%s' "$INPUT" | python3 -c '
 import json, sys, time, uuid
 d = json.load(sys.stdin)
 out = {
