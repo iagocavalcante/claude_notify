@@ -34,9 +34,10 @@ defmodule ClaudeNotify.JobReconciler do
   @default_retention_seconds 60 * 60 * 24 * 7
 
   # Capture IDs synchronously before the dispatcher can accept the first launch.
-  def start_link(_) do
-    inherited = JobStore.list(status: :running)
-    Task.start_link(fn -> run(inherited: inherited, boot: true) end)
+  def start_link(opts) do
+    job_store = Keyword.get(opts, :job_store, JobStore)
+    inherited = JobStore.list(job_store, status: :running)
+    Task.start_link(fn -> run(Keyword.merge(opts, inherited: inherited, boot: true)) end)
   end
 
   def child_spec(opts),

@@ -68,6 +68,28 @@ defmodule ClaudeNotify.JobReconcilerTest do
     )
   end
 
+  test "the supervisor entry point captures running jobs from the configured store", %{
+    store: store,
+    registry: registry
+  } do
+    {:ok, job} = JobStore.create(store, job_attrs())
+    {:ok, _} = JobStore.update_status(store, job.id, :running, %{})
+    {:ok, queued} = JobStore.create(store, job_attrs())
+
+    assert {:ok, task} =
+             JobReconciler.start_link(
+               job_store: store,
+               telegram: FakeTelegram,
+               project_registry: registry
+             )
+
+    ref = Process.monitor(task)
+    assert_receive {:DOWN, ^ref, :process, ^task, reason}, 5_000
+    assert reason in [:normal, :noproc]
+    assert JobStore.get(store, job.id).status == :failed
+    assert JobStore.get(store, queued.id).status == :queued
+  end
+
   describe "interrupted running jobs" do
     test "a :running job with no surviving process is marked failed and its message edited", %{
       store: store,
