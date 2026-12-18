@@ -183,6 +183,14 @@ defmodule ClaudeNotify.TerminalInjector do
 
   defp type_text_applescript do
     """
+    on checkTarget(ttyPath)
+      tell application "Terminal"
+        if not frontmost or tty of selected tab of front window is not ttyPath then
+          error "Terminal lost focus before sending the prompt"
+        end if
+      end tell
+    end checkTarget
+
     on run argv
       set ttyPath to item 1 of argv
       set inputText to item 2 of argv
@@ -199,7 +207,7 @@ defmodule ClaudeNotify.TerminalInjector do
             set windowTabs to {}
           end try
           repeat with t in windowTabs
-            if tty of t is ttyPath then
+            if tty of t is ttyPath and (count of processes of t) > 0 then
               set targetTab to t
               set targetWindow to w
             end if
@@ -216,16 +224,32 @@ defmodule ClaudeNotify.TerminalInjector do
         end if
       end tell
 
+      my checkTarget(ttyPath)
+      tell application "Terminal" to set previousScreen to contents of selected tab of front window
       set oldClipboard to the clipboard
       try
         set the clipboard to inputText
-        tell application "System Events"
-          tell process "Terminal"
-            keystroke "v" using command down
-            delay 0.05
-            keystroke return
+        my checkTarget(ttyPath)
+        tell application "System Events" to tell process "Terminal" to keystroke "v" using command down
+        -- Long and multiline pastes can be rendered as a collapsed placeholder.
+        set pasteVisible to false
+        repeat 20 times
+          delay 0.1
+          my checkTarget(ttyPath)
+          tell application "Terminal"
+            set currentScreen to contents of selected tab of front window
+            set tabWidth to number of columns of selected tab of front window
           end tell
-        end tell
+          if currentScreen is not previousScreen then
+            if (length of inputText) > tabWidth - 8 or inputText contains linefeed or currentScreen contains inputText then
+              set pasteVisible to true
+              exit repeat
+            end if
+          end if
+        end repeat
+        if not pasteVisible then error "Paste was not visible in Terminal. Check the tab before retrying."
+        my checkTarget(ttyPath)
+        tell application "System Events" to tell process "Terminal" to keystroke return
       on error errMsg number errNum
         set the clipboard to oldClipboard
         error errMsg number errNum
@@ -254,7 +278,7 @@ defmodule ClaudeNotify.TerminalInjector do
             set windowTabs to {}
           end try
           repeat with t in windowTabs
-            if tty of t is ttyPath then
+            if tty of t is ttyPath and (count of processes of t) > 0 then
               set targetTab to t
               set targetWindow to w
             end if
@@ -298,7 +322,7 @@ defmodule ClaudeNotify.TerminalInjector do
             set windowTabs to {}
           end try
           repeat with t in windowTabs
-            if tty of t is ttyPath then
+            if tty of t is ttyPath and (count of processes of t) > 0 then
               set targetTab to t
               set targetWindow to w
             end if

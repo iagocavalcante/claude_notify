@@ -103,7 +103,12 @@ defmodule ClaudeNotify.TerminalInjectorTest do
 
   test "Terminal.app backend runs osascript while unlocked" do
     assert :ok = TerminalInjector.send_text(%{tty_path: "/dev/ttys001"}, "x", opts())
-    assert_received {:cmd, "osascript", ["-e", _script, "/dev/ttys001", "x"]}
+    assert_received {:cmd, "osascript", ["-e", script, "/dev/ttys001", "x"]}
+    [before_enter, _] = String.split(script, "keystroke return")
+    assert before_enter =~ "(count of processes of t) > 0"
+    assert before_enter =~ "tty of selected tab of front window is not ttyPath"
+    assert before_enter =~ "currentScreen contains inputText"
+    assert before_enter =~ "if not pasteVisible then error"
   end
 
   test "tmux works while the screen is locked" do
