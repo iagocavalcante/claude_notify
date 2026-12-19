@@ -138,6 +138,7 @@ hook_map = {
     'UserPromptSubmit': 'claude-notify-prompt.sh',
     'Stop': 'claude-notify-stop.sh',
     'SessionEnd': 'claude-notify-session-end.sh',
+    'PermissionRequest': 'claude-notify-questions.sh',
     'Notification': 'claude-notify-notify.sh',
     'PostToolUse': 'claude-notify-tool.sh',
 }
@@ -145,6 +146,10 @@ hook_map = {
 for event, script in hook_map.items():
     cmd = f'{project_dir}/hooks/{script}'
     entry = {'matcher': '', 'hooks': [{'type': 'command', 'command': cmd}]}
+
+    if event == 'PermissionRequest':
+        entry['matcher'] = 'AskUserQuestion'
+        entry['hooks'][0]['timeout'] = 960
 
     if event not in hooks:
         hooks[event] = [entry]

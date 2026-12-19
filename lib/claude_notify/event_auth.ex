@@ -9,7 +9,7 @@ defmodule ClaudeNotify.EventAuth do
   @signature_header "x-claude-notify-signature"
   @timestamp_header "x-claude-notify-timestamp"
 
-  def verify(conn, namespace \\ :events) when namespace in [:events, :context] do
+  def verify(conn, namespace \\ :events) when namespace in [:events, :context, :questions] do
     with {:ok, secret} <- fetch_secret(),
          {:ok, raw_body} <- fetch_raw_body(conn),
          {:ok, timestamp} <- parse_timestamp(Conn.get_req_header(conn, @timestamp_header)),
@@ -84,6 +84,10 @@ defmodule ClaudeNotify.EventAuth do
   end
 
   defp signed_message(:events, timestamp, raw_body), do: "#{timestamp}.#{raw_body}"
+
+  defp signed_message(:questions, timestamp, raw_body),
+    do: "#{timestamp}./api/questions.#{raw_body}"
+
   defp signed_message(:context, timestamp, raw_body), do: "#{timestamp}./api/context.#{raw_body}"
 
   defp validate_replay(namespace, timestamp, signature) do

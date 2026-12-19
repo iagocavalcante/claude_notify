@@ -14,6 +14,7 @@ defmodule ClaudeNotify.Application do
         {Task.Supervisor, name: ClaudeNotify.Background},
         {ClaudeNotify.ProjectScope,
          async: Application.get_env(:claude_notify, :start_job_reconciler, true)},
+        {Registry, keys: :unique, name: ClaudeNotify.QuestionRegistry},
         ClaudeNotify.ReplayCache,
         ClaudeNotify.MemoryStore,
         ClaudeNotify.HandoffStore,

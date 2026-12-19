@@ -401,6 +401,10 @@ defmodule ClaudeNotify.TelegramPoller do
       Logger.info("TelegramPoller: callback: #{data}")
 
       case parse_callback_data(data) do
+        {:question, action} ->
+          ClaudeNotify.Questions.answer(message_id, action, callback_id)
+          state
+
         {:workspace, action} ->
           Telegram.answer_callback_query(callback_id, "Opening…")
           handle_workspace_callback(chat_id, action, message_id, state)
@@ -3561,6 +3565,7 @@ defmodule ClaudeNotify.TelegramPoller do
 
   # --- Helpers ---
 
+  defp parse_callback_data("ask:" <> action), do: {:question, action}
   defp parse_callback_data("workspace:" <> action), do: {:workspace, action}
   defp parse_callback_data("dash:refresh"), do: {:dash_refresh}
   defp parse_callback_data("nav:new"), do: {:nav, :new}

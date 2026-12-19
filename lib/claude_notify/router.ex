@@ -24,6 +24,16 @@ defmodule ClaudeNotify.Router do
     send_resp(conn, 200, Jason.encode!(%{status: "ok"}))
   end
 
+  post "/api/questions" do
+    with :ok <- ClaudeNotify.EventAuth.verify(conn, :questions),
+         {:ok, answers} <- ClaudeNotify.Questions.ask(conn.body_params) do
+      send_resp(conn, 200, Jason.encode!(answers))
+    else
+      :dismissed -> send_resp(conn, 204, "")
+      {:error, reason} -> context_error_response(conn, reason)
+    end
+  end
+
   post "/api/context" do
     params = conn.body_params
 

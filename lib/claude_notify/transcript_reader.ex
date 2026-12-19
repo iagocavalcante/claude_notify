@@ -85,6 +85,50 @@ defmodule ClaudeNotify.TranscriptReader do
     end
   end
 
+  # A later user/tool result or assistant turn supersedes the question.
+  def pending_questions(path, session_id) do
+    with {:ok, size} <- position(path),
+         {start, true} <- read_start(nil, size),
+         {:ok, data} <- read_from(path, start),
+         {complete, _} <- complete_jsonl(data, start),
+         %{"type" => "assistant", "sessionId" => ^session_id, "message" => %{"content" => blocks}}
+         when is_list(blocks) <-
+           complete |> drop_partial_prefix(start, true) |> latest_turn(),
+         [
+           %{
+             "type" => "tool_use",
+             "name" => "AskUserQuestion",
+             "input" => %{"questions" => questions}
+           }
+         ]
+         when is_list(questions) <-
+           Enum.filter(blocks, &match?(%{"type" => "tool_use"}, &1)),
+         true <- Enum.all?(questions, &valid_question?/1) do
+      questions
+    else
+      _ -> []
+    end
+  end
+
+  defp latest_turn(data) do
+    data
+    |> String.split("\n", trim: true)
+    |> Enum.reverse()
+    |> Enum.find_value(fn line ->
+      case Jason.decode(line) do
+        {:ok, %{"type" => role} = entry} when role in ["assistant", "user"] -> entry
+        _ -> nil
+      end
+    end)
+  end
+
+  def valid_question?(%{"question" => text, "options" => options})
+      when is_binary(text) and is_list(options) and length(options) in 2..9 do
+    Enum.all?(options, &match?(%{"label" => label} when is_binary(label), &1))
+  end
+
+  def valid_question?(_), do: false
+
   defp read_start(cursor, size) when is_integer(cursor) and cursor >= 0 and cursor <= size,
     do: {cursor, false}
 

@@ -29,6 +29,66 @@ defmodule ClaudeNotify.EventHandlerTest do
     :ok
   end
 
+  test "generic permission notices show only the current session's unanswered Claude questions" do
+    path = "/tmp/questions-#{System.unique_integer([:positive])}.jsonl"
+    on_exit(fn -> File.rm(path) end)
+
+    event = %{
+      "event" => "notification",
+      "session_id" => "ask",
+      "engine" => "claude",
+      "message" => "Claude needs your permission",
+      "transcript_path" => path,
+      "tty_path" => "/dev/ttys001"
+    }
+
+    question = %{
+      question: "Which fix?",
+      multiSelect: false,
+      options: [%{label: "Small", description: "Only this file"}, %{label: "Large"}]
+    }
+
+    write = fn questions ->
+      tool = %{type: "tool_use", name: "AskUserQuestion", input: %{questions: questions}}
+
+      entry = %{
+        type: "assistant",
+        sessionId: "ask",
+        message: %{role: "assistant", content: [tool]}
+      }
+
+      File.write!(path, Jason.encode!(entry) <> "\n")
+    end
+
+    write.([question])
+    assert [] == ClaudeNotify.TranscriptReader.pending_questions(path, "another")
+    EventHandler.handle_event(event)
+    assert_received {"sendMessage", %{"text" => text, "reply_markup" => markup}, _}
+    assert text =~ "Which fix"
+    assert text =~ "Only this file"
+
+    assert List.flatten(markup["inline_keyboard"]) |> Enum.map(& &1["callback_data"]) ==
+             ~w(ask:opt_1 ask:opt_2 ask:escape)
+
+    for questions <- [
+          [question, %{question | question: "Which branch?"}],
+          [%{question | multiSelect: true}]
+        ] do
+      write.(questions)
+      EventHandler.handle_event(event)
+      assert_received {"sendMessage", %{"text" => text, "reply_markup" => markup}, _}
+      assert text =~ "Small"
+      assert text =~ "Large"
+      if length(questions) == 2, do: assert(text =~ "Which branch")
+      assert [[%{"callback_data" => "ask:escape"}]] = markup["inline_keyboard"]
+    end
+
+    File.write!(path, Jason.encode!(%{type: "user", sessionId: "ask"}) <> "\n", [:append])
+    EventHandler.handle_event(event)
+    assert_received {"sendMessage", %{"text" => text}, _}
+    assert text =~ "Claude needs your permission"
+  end
+
   test "idle reminders do not create questions or replace a pending permission" do
     session_id = "idle"
     SessionStore.register_prompt(session_id, "run tests", "/tmp/project")

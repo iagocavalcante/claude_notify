@@ -10,7 +10,7 @@ Elixir app that sends interactive Telegram notifications for Claude Code and Cod
 - **Reply-to-session** — reply to any message to send text to that session's terminal (no need to `/select` first)
 - **Restart-safe terminal companion** — the selected Claude/Codex terminal, transcript cursor, reply routing, and bounded recent chat survive bot restarts
 - **Interactive approvals** — respond to permission prompts with Yes / No / Yes (don't ask) / Esc directly from Telegram; answered prompts keep the result visible and remove stale buttons
-- **Numbered option support** — for multi-choice prompts, choose options `1..9` from inline buttons
+- **Claude Code questions** — select one or more answers, use Next and Back to review grouped questions, then Submit directly from Telegram, even on a locked Mac. Use terminal leaves the decision to Claude Code. The interactive request expires after 15 minutes or a service restart. Sessions without the AskUserQuestion permission hook use the older notification buttons and require terminal input for grouped or multi-select answers.
 - **Safer terminal injection** — text input is sent via clipboard paste with TTY validation
 - **Security hardening** — signed hook events (HMAC), replay protection, and Telegram chat authorization
 - **Job dispatcher** — run a coding-agent CLI (`claude` or `codex`) headlessly against a discovered or registered project in its own isolated git worktree, with progress/completion reports and a `Create PR` button as the only push path
@@ -506,6 +506,18 @@ Add to `~/.claude/settings.json`:
         ]
       }
     ],
+    "PermissionRequest": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/path/to/claude_notify/hooks/claude-notify-questions.sh",
+            "timeout": 960
+          }
+        ]
+      }
+    ],
     "Notification": [
       {
         "matcher": "",
@@ -786,6 +798,7 @@ This covers the hook → Telegram → terminal-injection pipeline. For the job d
 |------|-------|---------------|
 | `claude-notify-prompt.sh` | `UserPromptSubmit` | Session ID, prompt text, working dir, TTY path |
 | `claude-notify-stop.sh` | `Stop` | Session ID, stop reason, working dir, final answer, optional diff |
+| `claude-notify-questions.sh` | Claude `PermissionRequest` for `AskUserQuestion` | Session ID, questions and options. Returns selected labels via `updatedInput.answers`. |
 | `claude-notify-notify.sh` | Claude `Notification` / Codex `PermissionRequest` | Session ID, notification type, permission message, TTY path, optional diff |
 | `claude-notify-tool.sh` | `PostToolUse` | Session ID, tool name, input, output |
 

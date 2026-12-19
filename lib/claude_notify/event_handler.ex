@@ -35,7 +35,9 @@ defmodule ClaudeNotify.EventHandler do
   end
 
   defp process_event(%{"event" => "notification"} = params) do
-    if TerminalOutput.idle_notification?(params), do: :ok, else: handle_notification(params)
+    if TerminalOutput.idle_notification?(params) or ClaudeNotify.Questions.handling?(params),
+      do: :ok,
+      else: handle_notification(params)
   end
 
   defp process_event(%{"event" => "session_start"} = params) do
@@ -58,6 +60,7 @@ defmodule ClaudeNotify.EventHandler do
 
   defp process_event(%{"event" => "stop"} = params) do
     session_id = params["session_id"]
+    ClaudeNotify.Questions.dismiss(session_id)
     stop_reason = params["stop_reason"] || "unknown"
     working_dir = params["working_dir"] || "unknown"
     git_diff = params["git_diff"]
@@ -111,6 +114,7 @@ defmodule ClaudeNotify.EventHandler do
     session = SessionStore.get_session(session_id)
     MemoryCapture.terminal(params, session)
     Continuity.terminal(session, :session_end)
+    ClaudeNotify.Questions.dismiss(session_id)
     SessionStore.remove_session(session_id)
     ActivityTracker.end_session(session_id)
     TaskTracker.end_session(session_id)
@@ -121,6 +125,7 @@ defmodule ClaudeNotify.EventHandler do
   defp process_event(%{"event" => "tool_use"} = params) do
     session_id = params["session_id"]
     tool_name = params["tool_name"] || "unknown"
+    if tool_name == "AskUserQuestion", do: ClaudeNotify.Questions.dismiss(session_id)
     tool_input = params["tool_input"] || ""
     working_dir = params["working_dir"] || "unknown"
 
@@ -186,7 +191,17 @@ defmodule ClaudeNotify.EventHandler do
 
   defp handle_notification(params) do
     session_id = params["session_id"]
-    message = params["message"] || ""
+
+    questions =
+      if params["engine"] != "codex" and params["message"] == "Claude needs your permission" do
+        params["transcript_path"]
+        |> resolve_transcript_path(session_id)
+        |> TranscriptReader.pending_questions(session_id)
+      else
+        []
+      end
+
+    {message, buttons} = question_content(questions, params["message"] || "", session_id)
     working_dir = params["working_dir"] || "unknown"
     git_diff = params["git_diff"]
 
@@ -207,18 +222,12 @@ defmodule ClaudeNotify.EventHandler do
     maybe_send_diff(git_diff, session_id)
 
     engine = session_engine(session_id)
-    text = MessageFormatter.notification_question(message, session_id, engine)
-    truncated? = MessageFormatter.notification_truncated?(message)
+    truncated? = questions == [] and MessageFormatter.notification_truncated?(message)
 
-    # Detect numbered options (multi-choice) vs simple yes/no
-    options = parse_numbered_options(message)
-
-    buttons =
-      if options != [] do
-        multi_choice_buttons(session_id, options)
-      else
-        notification_buttons(session_id)
-      end
+    text =
+      if truncated?,
+        do: MessageFormatter.notification_question(message, session_id, engine),
+        else: MessageFormatter.notification_question_full(message, session_id, engine)
 
     buttons =
       if truncated?,
@@ -247,6 +256,49 @@ defmodule ClaudeNotify.EventHandler do
   end
 
   # -- Private helpers --
+
+  defp question_content([], message, id) do
+    case parse_numbered_options(message) do
+      [] -> {message, notification_buttons(id)}
+      options -> {message, multi_choice_buttons(id, options)}
+    end
+  end
+
+  defp question_content(questions, _, id) do
+    single? = length(questions) == 1 and hd(questions)["multiSelect"] in [false, nil]
+
+    message =
+      Enum.map_join(questions, "\n\n", fn question ->
+        choices =
+          question["options"]
+          |> Enum.with_index(1)
+          |> Enum.map_join("\n", fn {option, n} ->
+            prefix = if single?, do: "#{n}. ", else: "• "
+
+            case option["description"] do
+              text when is_binary(text) and text != "" ->
+                prefix <> option["label"] <> " — " <> text
+
+              _ ->
+                prefix <> option["label"]
+            end
+          end)
+
+        question["question"] <> "\n" <> choices
+      end)
+
+    if single? do
+      {message, multi_choice_buttons(id, numbered_labels(hd(questions)))}
+    else
+      {message <> "\n\nSelect answers in Claude Code.", [["Esc", "#{id}:escape"]]}
+    end
+  end
+
+  defp numbered_labels(question) do
+    question["options"]
+    |> Enum.with_index(1)
+    |> Enum.map(fn {option, n} -> {to_string(n), option["label"]} end)
+  end
 
   defp notification_buttons(session_id) do
     [
